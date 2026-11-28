@@ -48,12 +48,28 @@ const REDRAW_INTERVAL: Duration = Duration::from_millis(200);
 const ONE_SHOT_DEADLINE: Duration = Duration::from_secs(10);
 const PROCESS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum StartupValidation {
     AddressMigration,
     NodeMaintenancePending,
     Builds,
     UpdatePending,
     PowerUnavailable,
+}
+
+fn startup_status_message(validation: StartupValidation) -> Option<&'static str> {
+    match validation {
+        StartupValidation::AddressMigration => Some(
+            "Node address recovery needs attention; Agent updates are deferred and monitoring remains available",
+        ),
+        StartupValidation::NodeMaintenancePending => Some(
+            "Node setup/removal is incomplete; resume its original mnode command. Monitoring remains available",
+        ),
+        StartupValidation::UpdatePending | StartupValidation::Builds => None,
+        StartupValidation::PowerUnavailable => Some(
+            "Power sampling is unavailable; monitoring continues without updating computer settings",
+        ),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -340,12 +356,14 @@ pub fn run_interactive(
                     &validation_state_dir.join("mtop-cache"),
                 )
                 .map_err(|(_, error)| error)?;
-                let local_power_setup_required =
-                    crate::node_admin::local_power_sampler_needs_setup()?;
-                match startup_observation(
-                    compatibility.requires_update(),
-                    local_power_setup_required,
-                ) {
+                // A stale helper binary can still serve live power samples.
+                // Report Power unavailable only when the socket is actually
+                // missing; routine helper refreshes are handled by normal
+                // cluster operations.
+                let local_power_unavailable =
+                    !crate::node_admin::local_power_sampler_socket_ready();
+                match startup_observation(compatibility.requires_update(), local_power_unavailable)
+                {
                     StartupObservation::AgentUpdatePending => {
                         return Ok(StartupValidation::UpdatePending);
                     }
@@ -372,32 +390,12 @@ pub fn run_interactive(
             let now = Instant::now();
             if !validation_finished {
                 match validation_rx.try_recv() {
-                    Ok(Ok(StartupValidation::AddressMigration)) => {
+                    Ok(Ok(validation)) => {
                         validation_finished = true;
-                        status_message = Some("Node address recovery needs attention; Agent updates are deferred and monitoring remains available".into());
-                    }
-                    Ok(Ok(StartupValidation::NodeMaintenancePending)) => {
-                        validation_finished = true;
-                        status_message = Some("Node setup/removal is incomplete; resume its original mnode command. Monitoring remains available".into());
-                    }
-                    Ok(Ok(StartupValidation::UpdatePending)) => {
-                        validation_finished = true;
-                        status_message = Some(
-                            "Agent update is pending; monitoring is read-only. Run an Agent-dependent operation when the cluster is idle to update".into(),
-                        );
-                    }
-                    Ok(Ok(StartupValidation::PowerUnavailable)) => {
-                        validation_finished = true;
-                        status_message = Some(
-                            "Power sampling is unavailable; monitoring continues without updating computer settings".into(),
-                        );
-                    }
-                    Ok(Ok(StartupValidation::Builds)) => {
-                        validation_finished = true;
-                        // Agent compatibility is checked in the background,
-                        // but monitoring must not turn a version notice into a
-                        // yellow footer banner while the user is inspecting a
-                        // node. Update-capable commands handle any mismatch.
+                        // Pending Agent updates are handled by update-capable
+                        // commands. mtop remains read-only without turning a
+                        // stale offline node into a footer banner.
+                        status_message = startup_status_message(validation).map(str::to_owned);
                     }
                     Ok(Err(error)) => {
                         validation_finished = true;

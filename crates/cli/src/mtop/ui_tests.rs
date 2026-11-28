@@ -2,13 +2,14 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use macluster_protocol::types::JobRecord;
 use ratatui::{Terminal, backend::TestBackend, layout::Rect, style::Color};
 
+use super::processes::ProcessSort;
 use super::{
     model::{DisplayNodeIdentity, MetricView, NodeRole, SortKey, aggregate_power},
     processes::{ProcessInfo, ProcessView},
     ui::{
         AppState, InputAction, LayoutMode, UiNode, disk_capacity_columns, handle_key,
         handle_key_with_node_page_size, job_label, layout_mode, logical_cpu_columns,
-        node_page_size, power_text, render, resources,
+        node_page_size, power_text, render, render_process_table, resources,
     },
 };
 
@@ -1363,6 +1364,145 @@ fn process_table_always_uses_a_single_cpu_label() {
         !compact.contains("CPU(avg)"),
         "compact process table must use CPU as its label: {compact}"
     );
+}
+
+#[test]
+fn process_table_prioritizes_pid_cpu_mem_then_elastic_command_and_time() {
+    let mut state = AppState::empty("mini01");
+    state.selected_id = Some("mini01-c".into());
+    state.expanded = true;
+    state.nodes.push(super::ui::UiNode {
+        identity: DisplayNodeIdentity {
+            id: "mini01-c".into(),
+            host: "192.0.2.12".into(),
+            role: NodeRole::Compute,
+            queues: vec!["mini01".into()],
+            compute_member: true,
+        },
+        metrics: MetricView::Loading,
+        jobs: vec![],
+        cpu_history: vec![],
+        last_error: None,
+        processes: ProcessView::Available {
+            rows: vec![ProcessInfo {
+                pid: 42,
+                cpu_percent: 200.0,
+                memory: "32M".into(),
+                cpu_time: "00:01.20".into(),
+                command: "abcdefghijklmnopqrstuvwxyz-very-long-command".into(),
+            }],
+            age: std::time::Duration::from_secs(1),
+            stale: false,
+            warning: None,
+        },
+    });
+
+    for (width, height) in [(160, 40), (80, 24)] {
+        let screen = rendered_lines(width, height, &state).join("\n");
+        let header = screen
+            .lines()
+            .find(|line| {
+                line.contains("PID")
+                    && line.contains("CPU%")
+                    && line.contains("MEM")
+                    && line.contains("COM")
+            })
+            .unwrap_or_else(|| panic!("process header missing at width {width}: {screen}"));
+        let pid = header.find("PID").unwrap();
+        let cpu = header.find("CPU%").unwrap();
+        let memory = header.find("MEM").unwrap();
+        let command = header.find("COM").unwrap();
+        if width >= 120 {
+            let time = header.find("TIME").unwrap();
+            assert!(
+                pid < cpu && cpu < memory && memory < time && time < command,
+                "wide process header should put COMMAND last at width {width}: {header}"
+            );
+        } else {
+            assert!(
+                pid < cpu && cpu < memory && memory < command,
+                "compact process header should prioritize COMMAND at width {width}: {header}"
+            );
+            assert!(
+                !header.contains("TIME"),
+                "compact process header should omit TIME at width {width}: {header}"
+            );
+        }
+
+        let row = screen
+            .lines()
+            .find(|line| {
+                line.contains("200.0")
+                    && line.contains("32M")
+                    && if width >= 120 {
+                        line.contains("00:01.20")
+                    } else {
+                        line.contains("abcd")
+                    }
+            })
+            .unwrap_or_else(|| panic!("process row missing at width {width}: {screen}"));
+        assert!(row.contains('…'), "long command should be elided: {row}");
+        assert!(
+            !row.contains("abcdefghijklmnopqrstuvwxyz-very-long-command"),
+            "long command was not truncated: {row}"
+        );
+        if width >= 120 {
+            assert!(
+                row.find("00:01.20").unwrap() < row.find("abcd").unwrap(),
+                "wide rows should put COMMAND last: {row}"
+            );
+        } else {
+            assert!(
+                !row.contains("00:01.20"),
+                "compact rows should omit TIME: {row}"
+            );
+        }
+    }
+}
+
+#[test]
+fn process_table_omits_time_before_command_header_would_be_truncated() {
+    let processes = ProcessView::Available {
+        rows: vec![ProcessInfo {
+            pid: 42,
+            cpu_percent: 200.0,
+            memory: "32M".into(),
+            cpu_time: "00:01.20".into(),
+            command: "abcdefghijklmnopqrstuvwxyz".into(),
+        }],
+        age: std::time::Duration::from_secs(1),
+        stale: false,
+        warning: None,
+    };
+    for width in [44, 45, 46] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 4)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_process_table(
+                    frame,
+                    Rect::new(0, 0, width, 4),
+                    &processes,
+                    ProcessSort::Cpu,
+                )
+            })
+            .unwrap();
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(width as usize)
+            .map(|line| line.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen.contains("COMMAND"),
+            "COMMAND must remain complete at width {width}: {screen}"
+        );
+        assert!(
+            !screen.contains("TIME"),
+            "TIME must be omitted before COMMAND is truncated at width {width}: {screen}"
+        );
+    }
 }
 
 #[test]

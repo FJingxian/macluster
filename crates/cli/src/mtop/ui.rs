@@ -1298,7 +1298,7 @@ fn detail_header_line<'a>(
     ])
 }
 
-fn render_process_table(
+pub(super) fn render_process_table(
     frame: &mut Frame<'_>,
     area: Rect,
     processes: &ProcessView,
@@ -1309,38 +1309,60 @@ fn render_process_table(
         ProcessView::Loading | ProcessView::Unavailable { .. } => Vec::new(),
     };
     sort_processes(&mut rows, process_sort);
-    if area.width < 52 {
+    const FULL_FIXED_WIDTH: u16 = 7 + 8 + 9 + 12;
+    const FULL_COLUMN_GAPS: u16 = 4;
+    const MIN_COMMAND_HEADER_WIDTH: u16 = 7;
+    let command_width = area
+        .width
+        .saturating_sub(FULL_FIXED_WIDTH + FULL_COLUMN_GAPS);
+    if command_width >= MIN_COMMAND_HEADER_WIDTH {
         let table = Table::new(
-            rows.iter().map(process_row_compact),
+            rows.iter()
+                .map(|process| process_row(process, usize::from(command_width))),
             [
-                Constraint::Length(6),
-                Constraint::Length(6),
-                Constraint::Min(8),
+                Constraint::Length(7),
+                Constraint::Length(8),
+                Constraint::Length(9),
+                Constraint::Length(12),
+                Constraint::Length(command_width),
             ],
         )
-        .header(
-            Row::new(["PID", "CPU", "COMMAND"])
-                .style(Style::default().add_modifier(Modifier::BOLD)),
-        );
+        .header(process_table_header(command_width));
         frame.render_widget(table, area);
         return;
     }
-    let table_rows = rows.iter().map(process_row);
+    const COMPACT_FIXED_WIDTH: u16 = 6 + 6 + 5;
+    const COMPACT_COLUMN_GAPS: u16 = 3;
+    let command_width = area
+        .width
+        .saturating_sub(COMPACT_FIXED_WIDTH + COMPACT_COLUMN_GAPS)
+        .max(4);
     let table = Table::new(
-        table_rows,
+        rows.iter()
+            .map(|process| process_row_compact(process, usize::from(command_width))),
         [
-            Constraint::Length(7),
-            Constraint::Length(8),
-            Constraint::Length(9),
-            Constraint::Length(12),
-            Constraint::Min(8),
+            Constraint::Length(6),
+            Constraint::Length(6),
+            Constraint::Length(5),
+            Constraint::Length(command_width),
         ],
     )
     .header(
-        Row::new(["PID", "CPU%", "MEM", "TIME", "COMMAND"])
+        Row::new(["PID", "CPU%", "MEM", "COMMAND"])
             .style(Style::default().add_modifier(Modifier::BOLD)),
     );
     frame.render_widget(table, area);
+}
+
+fn process_table_header(command_width: u16) -> Row<'static> {
+    Row::new([
+        Cell::from("PID"),
+        Cell::from("CPU%"),
+        Cell::from("MEM"),
+        Cell::from("TIME"),
+        Cell::from(truncate("COMMAND", usize::from(command_width))),
+    ])
+    .style(Style::default().add_modifier(Modifier::BOLD))
 }
 
 fn render_split_expanded_detail(
@@ -1863,21 +1885,22 @@ fn process_status(view: &ProcessView, sort: ProcessSort) -> String {
     }
 }
 
-fn process_row(process: &ProcessInfo) -> Row<'static> {
+fn process_row(process: &ProcessInfo, command_width: usize) -> Row<'static> {
     Row::new([
         process.pid.to_string(),
         format!("{:.1}", process.cpu_percent),
         process.memory.clone(),
         process.cpu_time.clone(),
-        process.command.clone(),
+        truncate(&process.command, command_width),
     ])
 }
 
-fn process_row_compact(process: &ProcessInfo) -> Row<'static> {
+fn process_row_compact(process: &ProcessInfo, command_width: usize) -> Row<'static> {
     Row::new([
         process.pid.to_string(),
         format!("{:.1}", process.cpu_percent),
-        process.command.clone(),
+        process.memory.clone(),
+        truncate(&process.command, command_width),
     ])
 }
 

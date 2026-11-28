@@ -76,6 +76,17 @@ fn startup_checks_are_observational_only() {
         super::startup_observation(false, false),
         super::StartupObservation::Continue
     );
+    assert_eq!(
+        super::startup_status_message(super::StartupValidation::UpdatePending),
+        None
+    );
+    assert_eq!(
+        super::startup_status_message(super::StartupValidation::Builds),
+        None
+    );
+    assert!(
+        super::startup_status_message(super::StartupValidation::NodeMaintenancePending).is_some()
+    );
 }
 
 #[test]

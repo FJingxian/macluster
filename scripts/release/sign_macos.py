@@ -9,6 +9,9 @@ import sys
 
 
 STABLE_IDENTIFIER = "org.macluster.macluster"
+STABLE_ADHOC_REQUIREMENT = (
+    f'=designated => identifier "{STABLE_IDENTIFIER}"'
+)
 IDENTITY_RE = re.compile(r'"([^"]+)"')
 
 
@@ -65,6 +68,8 @@ def codesign_command(binary, identity, timestamp=True, keychain=None):
         command.append("--timestamp")
     if keychain:
         command.extend(["--keychain", str(keychain)])
+    if identity == "-":
+        command.extend(["--requirements", STABLE_ADHOC_REQUIREMENT])
     command.append(str(binary))
     return command
 
@@ -81,6 +86,18 @@ def require_stable_requirement(requirement):
         )
     if "anchor apple generic" not in normalized:
         raise SigningError("designated requirement is not anchored to an Apple identity")
+
+
+def require_stable_adhoc_requirement(requirement):
+    normalized = requirement.lower()
+    if "cdhash h" in normalized:
+        raise SigningError(
+            "ad-hoc designated requirement is bound to a CDHash and will not survive rebuilds"
+        )
+    if f'identifier "{STABLE_IDENTIFIER}"'.lower() not in normalized:
+        raise SigningError(
+            f"ad-hoc designated requirement does not contain {STABLE_IDENTIFIER}"
+        )
 
 
 def _run(command, capture=False):
@@ -142,7 +159,9 @@ def sign_binary(binary, identity, timestamp=True, keychain=None):
     _run(codesign_command(binary, identity, timestamp=timestamp, keychain=keychain))
     _run(["codesign", "--verify", "--strict", "--verbose=4", str(binary)])
     if identity == "-":
-        return ""
+        requirement = designated_requirement(binary)
+        require_stable_adhoc_requirement(requirement)
+        return requirement
     requirement = designated_requirement(binary)
     require_stable_requirement(requirement)
     return requirement

@@ -70,6 +70,8 @@ pub fn unavailable(sampled_unix_ms: u64, reason: &str) -> MetricSnapshot {
         swap_used_bytes: None,
         disk_read_bytes_per_sec: None,
         disk_write_bytes_per_sec: None,
+        nfs_read_bytes_per_sec: None,
+        nfs_write_bytes_per_sec: None,
         network_rx_bytes_per_sec: None,
         network_tx_bytes_per_sec: None,
         power_watts: None,
@@ -111,7 +113,7 @@ fn now_ms() -> u64 {
 mod macos {
     use super::{DiskCapacity, FanReading, MetricSnapshot, Path, average_fan_speed_rpm, now_ms};
     use std::{
-        collections::BTreeMap,
+        collections::{BTreeMap, BTreeSet},
         ffi::CStr,
         io::{Read, Write},
         mem::MaybeUninit,
@@ -242,10 +244,12 @@ mod macos {
         let cpu_before = cpu_counters();
         let network_before = network_totals();
         let disk_before = disk_totals();
+        let nfs_before = nfs_totals();
         thread::sleep(Duration::from_millis(500));
         let cpu_after = cpu_counters();
         let network_after = network_totals();
         let disk_after = disk_totals();
+        let nfs_after = nfs_totals();
 
         let logical_cpu_percent = match (&cpu_before, &cpu_after) {
             (Ok(before), Ok(after)) => logical_cpu_utilization(before, after),
@@ -301,6 +305,23 @@ mod macos {
                 (None, None)
             }
         };
+        let (nfs_read_bytes_per_sec, nfs_write_bytes_per_sec) = match (nfs_before, nfs_after) {
+            (Ok(before), Ok(after)) if after.0 >= before.0 && after.1 >= before.1 => (
+                Some((after.0 - before.0) as f64 / elapsed),
+                Some((after.1 - before.1) as f64 / elapsed),
+            ),
+            (Err(error), _) | (_, Err(error)) => {
+                errors.insert("nfs_io".into(), error);
+                (None, None)
+            }
+            _ => {
+                errors.insert(
+                    "nfs_io".into(),
+                    "NFS connection counters reset during sampling".into(),
+                );
+                (None, None)
+            }
+        };
         let mut power = power_sample(&mut errors);
         let (system_disk_capacity, external_disk_capacities) = disk_capacity_sample();
         let cached_hardware = power.hardware_age_ms.is_some_and(|age| age <= 18_000);
@@ -325,6 +346,8 @@ mod macos {
             swap_used_bytes,
             disk_read_bytes_per_sec,
             disk_write_bytes_per_sec,
+            nfs_read_bytes_per_sec,
+            nfs_write_bytes_per_sec,
             network_rx_bytes_per_sec,
             network_tx_bytes_per_sec,
             power_watts: power.watts,
@@ -379,6 +402,8 @@ mod macos {
             swap_used_bytes,
             disk_read_bytes_per_sec: None,
             disk_write_bytes_per_sec: None,
+            nfs_read_bytes_per_sec: None,
+            nfs_write_bytes_per_sec: None,
             network_rx_bytes_per_sec: None,
             network_tx_bytes_per_sec: None,
             power_watts: power.watts,
@@ -1282,6 +1307,16 @@ mod macos {
     }
 
     fn network_totals() -> Result<(u64, u64), String> {
+        let bridge_config = Command::new("/sbin/ifconfig")
+            .arg("-a")
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !bridge_config.status.success() {
+            return Err("ifconfig -a failed".into());
+        }
+        let bridge_members = parse_bridge_members(
+            &String::from_utf8(bridge_config.stdout).map_err(|error| error.to_string())?,
+        );
         let output = Command::new("/usr/sbin/netstat")
             .args(["-ibn"])
             .output()
@@ -1290,7 +1325,21 @@ mod macos {
             return Err("netstat -ibn failed".into());
         }
         let text = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
-        parse_netstat(&text).ok_or_else(|| "could not parse interface byte counters".into())
+        parse_netstat_with_bridges(&text, &bridge_members)
+            .ok_or_else(|| "could not parse interface byte counters".into())
+    }
+
+    fn nfs_totals() -> Result<(u64, u64), String> {
+        let output = Command::new("/usr/sbin/netstat")
+            .args(["-anv", "-p", "tcp"])
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err("netstat -anv -p tcp failed".into());
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        parse_nfs_socket_totals(&text)
+            .ok_or_else(|| "could not parse NFS socket byte counters".into())
     }
 
     fn disk_totals() -> Result<(u64, u64), String> {
@@ -1332,10 +1381,25 @@ mod macos {
             .ok()
     }
 
-    fn parse_netstat(input: &str) -> Option<(u64, u64)> {
+    fn parse_bridge_members(input: &str) -> BTreeSet<String> {
+        input
+            .lines()
+            .filter_map(|line| {
+                line.trim()
+                    .strip_prefix("member: ")?
+                    .split_whitespace()
+                    .next()
+                    .map(str::to_owned)
+            })
+            .collect()
+    }
+
+    fn parse_netstat_with_bridges(
+        input: &str,
+        bridge_members: &BTreeSet<String>,
+    ) -> Option<(u64, u64)> {
         let mut headers = None;
-        let mut totals = (0_u64, 0_u64);
-        let mut interfaces = 0_u64;
+        let mut totals = BTreeMap::<String, (u64, u64)>::new();
         for line in input.lines() {
             let fields: Vec<_> = line.split_whitespace().collect();
             if fields.contains(&"Ibytes") && fields.contains(&"Obytes") {
@@ -1345,7 +1409,15 @@ mod macos {
             let Some(columns) = headers.as_ref() else {
                 continue;
             };
-            if fields.first().is_none_or(|name| !name.starts_with("en")) {
+            let Some(name) = fields.first() else {
+                continue;
+            };
+            // Aggregate every non-loopback interface so bridge, Ethernet,
+            // Wi-Fi, cellular, and tunnel traffic are all visible. A bridge
+            // reports the same packets as each member, so omit only those
+            // member interfaces to avoid double counting.
+            let relevant = *name != "lo0" && !bridge_members.contains(*name);
+            if !relevant {
                 continue;
             }
             let Some(i) = columns.iter().position(|field| *field == "Ibytes") else {
@@ -1360,11 +1432,56 @@ mod macos {
             let Some(tx) = fields.get(o).and_then(|value| value.parse::<u64>().ok()) else {
                 continue;
             };
+            totals.entry((*name).to_owned()).or_insert((rx, tx));
+        }
+        if totals.is_empty() {
+            return None;
+        }
+        Some(totals.into_values().fold((0_u64, 0_u64), |total, value| {
+            (
+                total.0.saturating_add(value.0),
+                total.1.saturating_add(value.1),
+            )
+        }))
+    }
+
+    #[cfg(test)]
+    fn parse_netstat(input: &str) -> Option<(u64, u64)> {
+        parse_netstat_with_bridges(input, &BTreeSet::new())
+    }
+
+    fn parse_nfs_socket_totals(input: &str) -> Option<(u64, u64)> {
+        let mut totals = (0_u64, 0_u64);
+        let mut recognized = false;
+        for line in input.lines() {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            if fields.contains(&"rxbytes") && fields.contains(&"txbytes") {
+                recognized = true;
+                continue;
+            }
+            if fields.len() <= 7 {
+                continue;
+            }
+            if fields.get(5).copied() != Some("ESTABLISHED") {
+                continue;
+            }
+            let Some(foreign) = fields.get(4) else {
+                continue;
+            };
+            if foreign.rsplit_once('.').map(|(_, port)| port) != Some("2049") {
+                continue;
+            }
+            let Some(rx) = fields.get(6).and_then(|value| value.parse::<u64>().ok()) else {
+                continue;
+            };
+            let Some(tx) = fields.get(7).and_then(|value| value.parse::<u64>().ok()) else {
+                continue;
+            };
             totals.0 = totals.0.saturating_add(rx);
             totals.1 = totals.1.saturating_add(tx);
-            interfaces += 1;
         }
-        (interfaces > 0).then_some(totals)
+        let _ = recognized;
+        Some(totals)
     }
 
     #[cfg(test)]
@@ -1374,6 +1491,21 @@ mod macos {
     #[cfg(test)]
     pub(super) fn parse_netstat_fixture(input: &str) -> Option<(u64, u64)> {
         parse_netstat(input)
+    }
+    #[cfg(test)]
+    pub(super) fn parse_bridge_members_fixture(input: &str) -> BTreeSet<String> {
+        parse_bridge_members(input)
+    }
+    #[cfg(test)]
+    pub(super) fn parse_netstat_with_bridges_fixture(
+        input: &str,
+        bridge_members: &BTreeSet<String>,
+    ) -> Option<(u64, u64)> {
+        parse_netstat_with_bridges(input, bridge_members)
+    }
+    #[cfg(test)]
+    pub(super) fn parse_nfs_socket_totals_fixture(input: &str) -> Option<(u64, u64)> {
+        parse_nfs_socket_totals(input)
     }
     #[cfg(test)]
     pub(super) fn parse_ioreg_fixture(input: &str) -> Option<(u64, u64)> {
@@ -1417,6 +1549,9 @@ mod macos {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_vendor = "apple")]
+    use std::collections::BTreeSet;
+
     #[test]
     fn fan_speed_is_the_average_of_readings_and_missing_fans_are_unavailable() {
         assert_eq!(super::average_fan_speed_rpm(&[]), None);
@@ -1438,17 +1573,47 @@ mod tests {
 
     #[cfg(target_vendor = "apple")]
     #[test]
-    fn network_totals_ignore_loopback_and_tunnels() {
+    fn network_totals_include_non_loopback_interfaces() {
         let input = "Name Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes\nen0 1500 link#4 aa 10 0 1000 11 0 2000\nlo0 16384 link#1 127 80 0 80000 80 0 90000\nutun0 1500 link#8 aa 20 0 9000 20 0 9000\nen1 1500 link#5 aa 1 0 500 1 0 600\n";
         assert_eq!(
             super::macos::parse_netstat_fixture(input),
-            Some((1500, 2600))
+            Some((10500, 11600))
         );
         assert_eq!(
             super::macos::parse_netstat_fixture(
                 "Name Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes\n"
             ),
             None
+        );
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn network_totals_include_all_interfaces_without_counting_loopback_or_bridge_members() {
+        let ifconfig = "bridge0: flags=8863<UP>\n\tmember: en1 flags=3\n\tmember: en2 flags=3\n";
+        let members = super::macos::parse_bridge_members_fixture(ifconfig);
+        assert_eq!(
+            members,
+            BTreeSet::from(["en1".to_owned(), "en2".to_owned()])
+        );
+        let netstat = "Name Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes\nlo0 16384 link#1 aa 1 0 100 1 0 200\nen0 1500 link#4 aa 10 0 1000 11 0 2000\nen1 1500 link#5 aa 20 0 2000 21 0 4000\nbridge0 1500 link#6 aa 30 0 3000 31 0 6000\nbridge0 1500 inet aa 30 0 3000 31 0 6000\nutun4 9000 link#7 aa 40 0 5000 41 0 7000\n";
+        assert_eq!(
+            super::macos::parse_netstat_with_bridges_fixture(netstat, &members),
+            Some((9000, 15000))
+        );
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn nfs_socket_totals_include_only_established_nfs_connections() {
+        let input = "Proto Recv-Q Send-Q Local Address Foreign Address (state) rxbytes txbytes rhiwat shiwat\n\
+tcp4 0 0 192.0.2.2.50000 192.0.2.5.2049 ESTABLISHED 1000 2000 1 1\n\
+tcp4 0 0 192.0.2.2.50001 192.0.2.5.2049 ESTABLISHED 300 400 1 1\n\
+tcp4 0 0 *.2049 *.* LISTEN 9 10 1 1\n\
+tcp4 0 0 192.0.2.2.50002 192.0.2.8.445 ESTABLISHED 5000 6000 1 1\n";
+        assert_eq!(
+            super::macos::parse_nfs_socket_totals_fixture(input),
+            Some((1300, 2400))
         );
     }
 

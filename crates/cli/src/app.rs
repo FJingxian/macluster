@@ -8228,6 +8228,8 @@ fn aggregate_metrics(nodes: &[NodeMetricRow]) -> MetricSnapshot {
         swap_used_bytes: sum_u64(|metric| metric.swap_used_bytes),
         disk_read_bytes_per_sec: sum(|metric| metric.disk_read_bytes_per_sec),
         disk_write_bytes_per_sec: sum(|metric| metric.disk_write_bytes_per_sec),
+        nfs_read_bytes_per_sec: sum(|metric| metric.nfs_read_bytes_per_sec),
+        nfs_write_bytes_per_sec: sum(|metric| metric.nfs_write_bytes_per_sec),
         network_rx_bytes_per_sec: sum(|metric| metric.network_rx_bytes_per_sec),
         network_tx_bytes_per_sec: sum(|metric| metric.network_tx_bytes_per_sec),
         power_watts: if mixed_power {
@@ -8269,7 +8271,7 @@ const METRIC_HEADERS: [&str; 10] = [
     "CPU%",
     "MEM(GiB)",
     "GPU%",
-    "DISK(R/W)",
+    "I/O(R/W)",
     "NET(down/up)",
     "POWER",
     "TEMP",
@@ -8420,8 +8422,14 @@ fn metric_cells(
     let gpu = format_opt(metric.gpu_percent.map(|value| format!("{value:.0}")));
     let cpu_temperature = format_opt(metric.cpu_temp_celsius.map(|value| format!("{value:.1}°C")));
     let disk = format_pair(
-        metric.disk_read_bytes_per_sec,
-        metric.disk_write_bytes_per_sec,
+        sum_optional_rates(
+            metric.disk_read_bytes_per_sec,
+            metric.nfs_read_bytes_per_sec,
+        ),
+        sum_optional_rates(
+            metric.disk_write_bytes_per_sec,
+            metric.nfs_write_bytes_per_sec,
+        ),
         1024.0,
         "KiB/s",
     );
@@ -8620,6 +8628,14 @@ fn format_pair(first: Option<f64>, second: Option<f64>, scale: f64, suffix: &str
             format!("{:.1}/{:.1} {suffix}", first / scale, second / scale)
         }
         _ => "N/A".into(),
+    }
+}
+
+fn sum_optional_rates(first: Option<f64>, second: Option<f64>) -> Option<f64> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(first + second),
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        (None, None) => None,
     }
 }
 
@@ -12669,7 +12685,7 @@ share_uuid = "00000000-0000-4000-8000-000000000002"
     #[test]
     fn one_shot_monitor_uses_compact_metric_headers_and_values() {
         let header = metric_table_header();
-        for label in ["CPU%", "MEM(GiB)", "TEMP", "DISK(R/W)", "NET(down/up)"] {
+        for label in ["CPU%", "MEM(GiB)", "TEMP", "I/O(R/W)", "NET(down/up)"] {
             assert!(header.contains(label), "header: {header:?}");
         }
         for old_label in ["MEMORY", "CPU TEMP", "DISK R/W", "NET RX/TX"] {

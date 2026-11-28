@@ -599,6 +599,8 @@ fn pool_memory_disk_and_network_sum_only_fresh_complete_pairs() {
             memory_total_bytes: Some(8),
             disk_read_bytes_per_sec: Some(2.0),
             disk_write_bytes_per_sec: Some(1.0),
+            nfs_read_bytes_per_sec: Some(3.0),
+            nfs_write_bytes_per_sec: Some(4.0),
             network_rx_bytes_per_sec: Some(4.0),
             network_tx_bytes_per_sec: Some(3.0),
             ..Default::default()
@@ -631,7 +633,7 @@ fn pool_memory_disk_and_network_sum_only_fresh_complete_pairs() {
     assert_eq!((memory.valid_nodes, memory.total_nodes), (1, 3));
     assert_eq!(
         (disk.read_bytes_per_sec, disk.write_bytes_per_sec),
-        (Some(2.0), Some(6.0))
+        (Some(5.0), Some(10.0))
     );
     assert_eq!(
         (network.rx_bytes_per_sec, network.tx_bytes_per_sec),

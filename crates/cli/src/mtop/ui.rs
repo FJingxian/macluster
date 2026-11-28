@@ -297,6 +297,8 @@ pub(super) fn resources(view: &MetricView) -> ResourceValues {
         memory_total_bytes: snapshot.memory_total_bytes,
         disk_read_bytes_per_sec: snapshot.disk_read_bytes_per_sec,
         disk_write_bytes_per_sec: snapshot.disk_write_bytes_per_sec,
+        nfs_read_bytes_per_sec: snapshot.nfs_read_bytes_per_sec,
+        nfs_write_bytes_per_sec: snapshot.nfs_write_bytes_per_sec,
         network_rx_bytes_per_sec: snapshot.network_rx_bytes_per_sec,
         network_tx_bytes_per_sec: snapshot.network_tx_bytes_per_sec,
         power_watts: snapshot.power_watts,
@@ -504,7 +506,7 @@ fn render_summary(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         )
     };
     let disk_text = format!(
-        "DISK(R/W) {}",
+        "I/O(R/W) {}",
         match (disk.read_bytes_per_sec, disk.write_bytes_per_sec) {
             (Some(read), Some(write)) => format!(
                 "{:.2}/{:.2} MB/s{}",
@@ -629,7 +631,7 @@ impl NodeColumn {
             Self::Cpu => "CPU%",
             Self::Memory => "MEM(GiB)",
             Self::Gpu => "GPU%",
-            Self::Disk => "DISK(R/W)",
+            Self::Disk => "I/O(R/W)",
             Self::Network => "NET(down/up)",
             Self::Power => "POWER",
             Self::CpuTemp => "TEMP",
@@ -889,7 +891,10 @@ fn node_cell_value(
     let cpu = pair_percent(res.cpu_percent, res.cpu_max_percent);
     let cpu_temperature = cpu_temperature_text(res.cpu_temp_celsius);
     let memory = memory_text(&res);
-    let disk = pair_rate(res.disk_read_bytes_per_sec, res.disk_write_bytes_per_sec);
+    let disk = pair_rate(
+        res.storage_read_bytes_per_sec(),
+        res.storage_write_bytes_per_sec(),
+    );
     let network = pair_rate(res.network_rx_bytes_per_sec, res.network_tx_bytes_per_sec);
     let power = power_cell(&node.metrics);
     let gpu = gpu_cell(&res);
@@ -1074,10 +1079,10 @@ fn render_detail(
             power_text(&node.metrics)
         )),
         Line::from(format!(
-            "DISK(R/W) {}   NET(down/up) {}   FAN {}",
+            "I/O(R/W) {}   NET(down/up) {}   FAN {}",
             pair_rate(
-                resources.disk_read_bytes_per_sec,
-                resources.disk_write_bytes_per_sec
+                resources.storage_read_bytes_per_sec(),
+                resources.storage_write_bytes_per_sec()
             ),
             pair_rate(
                 resources.network_rx_bytes_per_sec,
@@ -1212,10 +1217,10 @@ fn render_expanded_detail(
     );
     frame.render_widget(
         Paragraph::new(format!(
-            "DISK(R/W) {}   NET(down/up) {}",
+            "I/O(R/W) {}   NET(down/up) {}",
             pair_rate(
-                resources.disk_read_bytes_per_sec,
-                resources.disk_write_bytes_per_sec
+                resources.storage_read_bytes_per_sec(),
+                resources.storage_write_bytes_per_sec()
             ),
             pair_rate(
                 resources.network_rx_bytes_per_sec,
@@ -1611,14 +1616,14 @@ fn render_resource_panel(
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(
-                    if compact_io { "I/O" } else { "DISK(R/W)" },
+                    if compact_io { "I/O" } else { "I/O(R/W)" },
                     resource_label_style(Color::Blue, no_color),
                 ),
                 Span::raw(format!(
                     " {}",
                     pair_rate(
-                        resources.disk_read_bytes_per_sec,
-                        resources.disk_write_bytes_per_sec,
+                        resources.storage_read_bytes_per_sec(),
+                        resources.storage_write_bytes_per_sec(),
                     )
                 )),
             ])),

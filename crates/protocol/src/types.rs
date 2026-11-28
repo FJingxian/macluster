@@ -316,6 +316,12 @@ pub struct MetricSnapshot {
     pub swap_used_bytes: Option<u64>,
     pub disk_read_bytes_per_sec: Option<f64>,
     pub disk_write_bytes_per_sec: Option<f64>,
+    /// NFS client payload bytes received/sent over established TCP NFS
+    /// sessions. NFS traffic bypasses local block-device counters on macOS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nfs_read_bytes_per_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nfs_write_bytes_per_sec: Option<f64>,
     pub network_rx_bytes_per_sec: Option<f64>,
     pub network_tx_bytes_per_sec: Option<f64>,
     pub power_watts: Option<f64>,
@@ -475,6 +481,8 @@ mod metric_snapshot_tests {
             swap_used_bytes: None,
             disk_read_bytes_per_sec: None,
             disk_write_bytes_per_sec: None,
+            nfs_read_bytes_per_sec: None,
+            nfs_write_bytes_per_sec: None,
             network_rx_bytes_per_sec: None,
             network_tx_bytes_per_sec: None,
             power_watts: None,

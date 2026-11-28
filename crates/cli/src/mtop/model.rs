@@ -278,6 +278,8 @@ pub struct ResourceValues {
     pub memory_total_bytes: Option<u64>,
     pub disk_read_bytes_per_sec: Option<f64>,
     pub disk_write_bytes_per_sec: Option<f64>,
+    pub nfs_read_bytes_per_sec: Option<f64>,
+    pub nfs_write_bytes_per_sec: Option<f64>,
     pub network_rx_bytes_per_sec: Option<f64>,
     pub network_tx_bytes_per_sec: Option<f64>,
     pub power_watts: Option<f64>,
@@ -286,6 +288,24 @@ pub struct ResourceValues {
     pub power_fresh: bool,
     pub gpu_percent: Option<f64>,
     pub gpu_fresh: bool,
+}
+
+impl ResourceValues {
+    pub fn storage_read_bytes_per_sec(&self) -> Option<f64> {
+        sum_optional_rates(self.disk_read_bytes_per_sec, self.nfs_read_bytes_per_sec)
+    }
+
+    pub fn storage_write_bytes_per_sec(&self) -> Option<f64> {
+        sum_optional_rates(self.disk_write_bytes_per_sec, self.nfs_write_bytes_per_sec)
+    }
+}
+
+fn sum_optional_rates(first: Option<f64>, second: Option<f64>) -> Option<f64> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(first + second),
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        (None, None) => None,
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -480,8 +500,8 @@ pub struct DiskAggregate {
 
 pub fn aggregate_disk(rows: &[ResourceValues]) -> DiskAggregate {
     let (first, second, valid_nodes) = aggregate_io(rows, |row| {
-        row.disk_read_bytes_per_sec
-            .zip(row.disk_write_bytes_per_sec)
+        row.storage_read_bytes_per_sec()
+            .zip(row.storage_write_bytes_per_sec())
     });
     DiskAggregate {
         read_bytes_per_sec: first,

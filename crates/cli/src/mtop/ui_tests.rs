@@ -347,7 +347,7 @@ fn node_columns_expand_in_priority_order_as_width_allows() {
     for (width, expected, hidden) in [
         (
             70,
-            vec!["NODE", "RUN/WAIT", "CPU%", "MEM(GiB)", "GPU%", "DISK(R/W)"],
+            vec!["NODE", "RUN/WAIT", "CPU%", "MEM(GiB)", "GPU%", "I/O(R/W)"],
             "NET(down/up)",
         ),
         (
@@ -358,7 +358,7 @@ fn node_columns_expand_in_priority_order_as_width_allows() {
                 "CPU%",
                 "MEM(GiB)",
                 "GPU%",
-                "DISK(R/W)",
+                "I/O(R/W)",
                 "NET(down/up)",
                 "POWER",
             ],
@@ -372,7 +372,7 @@ fn node_columns_expand_in_priority_order_as_width_allows() {
                 "CPU%",
                 "MEM(GiB)",
                 "GPU%",
-                "DISK(R/W)",
+                "I/O(R/W)",
                 "NET(down/up)",
                 "POWER",
                 "TEMP",
@@ -387,7 +387,7 @@ fn node_columns_expand_in_priority_order_as_width_allows() {
                 "CPU%",
                 "MEM(GiB)",
                 "GPU%",
-                "DISK(R/W)",
+                "I/O(R/W)",
                 "NET(down/up)",
                 "POWER",
                 "TEMP",
@@ -676,7 +676,7 @@ fn visible_numeric_columns_keep_full_values_and_power_freshness_markers() {
         let row = lines.iter().find(|line| line.contains("0/0")).unwrap();
         for (label, value) in [
             ("CPU%", "100/1200"),
-            ("DISK(R/W)", "1000.0/2000.0 MB/s"),
+            ("I/O(R/W)", "1000.0/2000.0 MB/s"),
             ("POWER", "123.4W*"),
         ] {
             if header.contains(label) {
@@ -854,7 +854,7 @@ fn details_show_average_fan_speed_or_na_with_compact_metric_names() {
     let screen = rendered_lines(160, 24, &state).join("\n");
     assert!(screen.contains("FAN 1376 RPM"), "details: {screen:?}");
     assert!(screen.contains("MEM(GiB)"), "details: {screen:?}");
-    assert!(screen.contains("DISK(R/W)"), "details: {screen:?}");
+    assert!(screen.contains("I/O(R/W)"), "details: {screen:?}");
     assert!(screen.contains("NET(down/up)"), "details: {screen:?}");
 
     let narrow_screen = rendered_lines(80, 30, &state).join("\n");

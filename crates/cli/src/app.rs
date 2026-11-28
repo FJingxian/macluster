@@ -13134,7 +13134,7 @@ OPTIONS
   -o, --output PATH   Set stdout destination.
   -e, --error PATH    Set stderr destination.
   --env KEY=VALUE     Override one environment variable.
-  --stage-output      Stage outputs in $MCLUSTER_OUTPUT_DIR and rsync on success.
+  --stage-output      Stage in $MCLUSTER_OUTPUT_DIR, publish on success.
   -v, --verbose       Save timestamped output and resource samples.
 
 EXAMPLES

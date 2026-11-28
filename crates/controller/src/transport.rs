@@ -8,8 +8,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -37,11 +37,395 @@ const MAX_STDERR_BYTES: usize = 256 * 1024;
 const MAX_OUTSTANDING_PROBES: usize = 64;
 const AGENT_AUTO_UPDATE_RETRY: Duration = Duration::from_secs(30);
 const AGENT_AUTO_UPDATE_TIMEOUT: Duration = Duration::from_secs(120);
+const PERSISTENT_SESSION_IDLE_TTL: Duration = Duration::from_secs(180);
 const INTERACTIVE_SSH_ALIVE_INTERVAL: &str = "-oServerAliveInterval=5";
 const INTERACTIVE_SSH_ALIVE_COUNT: &str = "-oServerAliveCountMax=3";
 static OUTSTANDING_PROBES: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_AGENT_AUTO_UPDATES: AtomicUsize = AtomicUsize::new(0);
 const MAX_CONCURRENT_AGENT_AUTO_UPDATES: usize = 4;
+
+fn uses_persistent_session(node: &NodeConfig, operation: &Operation) -> bool {
+    node.transport == Transport::Ssh
+        && !matches!(
+            operation,
+            Operation::ReconcileNfs { .. } | Operation::ReconcileSmb { .. } | Operation::Health
+        )
+}
+
+fn invalidates_persistent_session(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::ReconcileNfs { .. } | Operation::ReconcileSmb { .. }
+    )
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SessionFingerprint {
+    transport: Transport,
+    host: String,
+    ssh_port: Option<u16>,
+    ssh_user: Option<String>,
+    ssh_identity_file: Option<String>,
+    remote_binary: String,
+    remote_config: Option<String>,
+    machine_uuid: Option<String>,
+    config_path: PathBuf,
+    config_generation: u64,
+}
+
+impl SessionFingerprint {
+    fn new(node: &NodeConfig, config_path: &Path, config_generation: u64) -> Self {
+        Self {
+            transport: node.transport,
+            host: node.host.clone(),
+            ssh_port: node.ssh_port,
+            ssh_user: node.ssh_user.clone(),
+            ssh_identity_file: node.ssh_identity_file.clone(),
+            remote_binary: node.remote_binary.clone(),
+            remote_config: node.remote_config.clone(),
+            machine_uuid: node.machine_uuid.clone(),
+            config_path: config_path.to_path_buf(),
+            config_generation,
+        }
+    }
+}
+
+struct PersistentAgentSession {
+    fingerprint: SessionFingerprint,
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    stdout: std::process::ChildStdout,
+    last_used: Instant,
+}
+
+impl PersistentAgentSession {
+    fn spawn(
+        mut command: Command,
+        fingerprint: SessionFingerprint,
+    ) -> Result<Self, TransportError> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command
+            .spawn()
+            .map_err(|error| TransportError::Io(error.to_string()))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| TransportError::Io("failed to open agent stdin".into()))?;
+        {
+            use std::os::fd::AsRawFd;
+            set_nonblocking(stdin.as_raw_fd())
+                .map_err(|error| TransportError::Io(error.to_string()))?;
+        }
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| TransportError::Io("failed to open agent stdout".into()))?;
+        Ok(Self {
+            fingerprint,
+            child,
+            stdin: Some(stdin),
+            stdout,
+            last_used: Instant::now(),
+        })
+    }
+
+    fn is_reusable(&mut self, fingerprint: &SessionFingerprint) -> bool {
+        if &self.fingerprint != fingerprint
+            || self.last_used.elapsed() >= PERSISTENT_SESSION_IDLE_TTL
+        {
+            return false;
+        }
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn exchange(
+        &mut self,
+        request_bytes: &[u8],
+        request_id: RequestId,
+        deadline: Instant,
+    ) -> Result<Response, SessionCallError> {
+        let stdin = self.stdin.as_mut().ok_or(SessionCallError::Closed)?;
+        write_all_with_deadline(stdin, request_bytes, deadline)?;
+        let mut reader = TimeoutReader {
+            stdout: &mut self.stdout,
+            deadline,
+        };
+        match read_frame::<_, Response>(&mut reader) {
+            Ok(Some(response)) => {
+                self.last_used = Instant::now();
+                if response.request_id != request_id {
+                    return Err(SessionCallError::Protocol(
+                        "node agent returned a mismatched request ID".into(),
+                    ));
+                }
+                Ok(response)
+            }
+            Ok(None) => Err(SessionCallError::Closed),
+            Err(macluster_protocol::framing::FrameError::Io(error))
+                if error.kind() == io::ErrorKind::TimedOut =>
+            {
+                Err(SessionCallError::Timeout)
+            }
+            Err(macluster_protocol::framing::FrameError::Io(_)) => Err(SessionCallError::Closed),
+            Err(error) => Err(SessionCallError::Protocol(error.to_string())),
+        }
+    }
+}
+
+impl Drop for PersistentAgentSession {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+enum SessionCallError {
+    Closed,
+    Timeout,
+    Protocol(String),
+}
+
+struct TimeoutReader<'a> {
+    stdout: &'a mut std::process::ChildStdout,
+    deadline: Instant,
+}
+
+impl Read for TimeoutReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        let fd = self.stdout.as_raw_fd();
+        loop {
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "agent read timed out",
+                ));
+            }
+            let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
+            let mut pollfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+            if ready == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "agent read timed out",
+                ));
+            }
+            if ready < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            return self.stdout.read(buf);
+        }
+    }
+}
+
+fn set_nonblocking(fd: libc::c_int) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let updated = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    if updated < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn write_all_with_deadline(
+    stdin: &mut std::process::ChildStdin,
+    mut bytes: &[u8],
+    deadline: Instant,
+) -> Result<(), SessionCallError> {
+    use std::os::fd::AsRawFd;
+    let fd = stdin.as_raw_fd();
+    while !bytes.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(SessionCallError::Timeout);
+        }
+        let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+        if ready == 0 {
+            return Err(SessionCallError::Timeout);
+        }
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(SessionCallError::Closed);
+        }
+        if (pollfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            return Err(SessionCallError::Closed);
+        }
+        match stdin.write(bytes) {
+            Ok(0) => return Err(SessionCallError::Closed),
+            Ok(written) => bytes = &bytes[written..],
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return Err(SessionCallError::Closed),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct AgentSessionSlotState {
+    in_use: bool,
+    generation: u64,
+    session: Option<PersistentAgentSession>,
+}
+
+#[derive(Default)]
+struct AgentSessionSlot {
+    state: Mutex<AgentSessionSlotState>,
+    ready: Condvar,
+}
+
+struct AgentSessionLease {
+    slot: Arc<AgentSessionSlot>,
+    generation: u64,
+    session: Option<PersistentAgentSession>,
+}
+
+impl AgentSessionLease {
+    fn acquire(slot: Arc<AgentSessionSlot>, deadline: Instant) -> Result<Self, TransportError> {
+        let mut state = slot
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while state.in_use {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(TransportError::Timeout);
+            }
+            let (next_state, wait_result) = slot
+                .ready
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next_state;
+            if state.in_use && wait_result.timed_out() {
+                return Err(TransportError::Timeout);
+            }
+        }
+        state.in_use = true;
+        let generation = state.generation;
+        let session = state.session.take();
+        drop(state);
+        Ok(Self {
+            slot,
+            generation,
+            session,
+        })
+    }
+}
+
+impl Drop for AgentSessionLease {
+    fn drop(&mut self) {
+        let mut state = self
+            .slot
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.generation == self.generation {
+            state.session = self.session.take();
+        } else {
+            drop(self.session.take());
+        }
+        state.in_use = false;
+        self.slot.ready.notify_one();
+    }
+}
+
+#[derive(Clone, Default)]
+struct AgentSessionPool {
+    slots: Arc<Mutex<HashMap<String, Arc<AgentSessionSlot>>>>,
+    config_generation: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for AgentSessionPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentSessionPool").finish_non_exhaustive()
+    }
+}
+
+impl AgentSessionPool {
+    fn config_generation(&self) -> u64 {
+        self.config_generation.load(Ordering::Acquire)
+    }
+
+    fn slot_for(&self, node_id: &str) -> Arc<AgentSessionSlot> {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            slots
+                .entry(node_id.to_owned())
+                .or_insert_with(|| Arc::new(AgentSessionSlot::default())),
+        )
+    }
+
+    fn invalidate(&self, node_id: &str) {
+        let slot = {
+            let slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slots.get(node_id).cloned()
+        };
+        if let Some(slot) = slot {
+            let mut state = slot
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.generation = state.generation.wrapping_add(1);
+            state.session = None;
+        }
+    }
+
+    fn invalidate_all(&self) {
+        self.config_generation.fetch_add(1, Ordering::AcqRel);
+        let slots = {
+            let slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slots.values().cloned().collect::<Vec<_>>()
+        };
+        for slot in slots {
+            let mut state = slot
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.generation = state.generation.wrapping_add(1);
+            state.session = None;
+        }
+    }
+}
 
 fn bounded_timeout(configured: Duration, maximum: Duration) -> Duration {
     if configured.is_zero() {
@@ -122,6 +506,10 @@ pub trait NodeTransport: Send + Sync + 'static {
     fn host_reachable(&self, node: &NodeConfig, timeout: Duration) -> Option<bool> {
         self.endpoint_reachable(node, timeout)
     }
+
+    /// Drop any cached persistent node sessions so subsequent requests
+    /// reconnect against freshly reloaded cluster configuration.
+    fn invalidate_sessions(&self) {}
 }
 
 #[cfg(test)]
@@ -171,6 +559,7 @@ fn system_endpoint_reachable(host: &str, port: u16, timeout: Duration) -> Option
 pub struct ClusterTransport {
     config_path: PathBuf,
     ssh_pool: SshPool,
+    sessions: AgentSessionPool,
     pub timeout: Duration,
     cluster_id: Option<String>,
     agent_update_retry_at: Arc<Mutex<HashMap<String, Instant>>>,
@@ -197,11 +586,103 @@ impl ClusterTransport {
         Self {
             config_path,
             ssh_pool: SshPool::new(namespace),
+            sessions: AgentSessionPool::default(),
             timeout: DEFAULT_TIMEOUT,
             cluster_id,
             agent_update_retry_at: Arc::new(Mutex::new(HashMap::new())),
             local_agent: Arc::new(OnceLock::new()),
             agent_cache_root: None,
+        }
+    }
+
+    fn call_persistent(
+        &self,
+        node_id: &NodeId,
+        node: &NodeConfig,
+        operation: Operation,
+    ) -> Result<ResponseBody, TransportError> {
+        if !uses_persistent_session(node, &operation) {
+            let invalidate =
+                node.transport == Transport::Ssh && invalidates_persistent_session(&operation);
+            let result = self.call_once(node_id, node, operation);
+            if invalidate {
+                self.sessions.invalidate(node_id.as_str());
+            }
+            return result;
+        }
+        let timeout = operation_timeout(&operation, self.timeout);
+        let deadline = Instant::now() + timeout;
+        let request_id = RequestId::random();
+        let request = Request {
+            protocol_version: PROTOCOL_VERSION,
+            request_id,
+            operation: operation.clone(),
+        };
+        let mut request_bytes = Vec::new();
+        write_frame(&mut request_bytes, &request)
+            .map_err(|error| TransportError::Protocol(error.to_string()))?;
+        let fingerprint =
+            SessionFingerprint::new(node, &self.config_path, self.sessions.config_generation());
+        let slot = self.sessions.slot_for(node_id.as_str());
+        let mut lease = AgentSessionLease::acquire(slot, deadline)?;
+        if let Some(session) = lease.session.as_mut() {
+            if session.is_reusable(&fingerprint) {
+                match session.exchange(&request_bytes, request_id, deadline) {
+                    Ok(response) => {
+                        if response.protocol_version != PROTOCOL_VERSION {
+                            return Err(TransportError::Remote(ProtocolError::IncompatibleVersion));
+                        }
+                        return response.result.map_err(TransportError::Remote);
+                    }
+                    Err(SessionCallError::Timeout) => {
+                        lease.session = None;
+                        return Err(TransportError::Timeout);
+                    }
+                    Err(SessionCallError::Protocol(message)) => {
+                        lease.session = None;
+                        return Err(TransportError::Protocol(message));
+                    }
+                    Err(SessionCallError::Closed) => {
+                        lease.session = None;
+                    }
+                }
+            } else {
+                lease.session = None;
+            }
+        }
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+            return Err(TransportError::Timeout);
+        }
+        let command =
+            Self::command_for_with_pool(node_id, node, &self.config_path, Some(&self.ssh_pool))?;
+        let mut fresh = PersistentAgentSession::spawn(command, fingerprint)?;
+        match fresh.exchange(&request_bytes, request_id, deadline) {
+            Ok(response) => {
+                lease.session = Some(fresh);
+                if response.protocol_version != PROTOCOL_VERSION {
+                    return Err(TransportError::Remote(ProtocolError::IncompatibleVersion));
+                }
+                response.result.map_err(TransportError::Remote)
+            }
+            Err(SessionCallError::Timeout) => {
+                drop(fresh);
+                Err(TransportError::Timeout)
+            }
+            Err(SessionCallError::Protocol(message)) => {
+                drop(fresh);
+                Err(TransportError::Protocol(message))
+            }
+            Err(SessionCallError::Closed) => {
+                drop(fresh);
+                drop(lease);
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(TransportError::Timeout);
+                }
+                // Fall back once to one-shot execution so stderr diagnostics
+                // and missing/incompatible Agent auto-refresh work identically.
+                self.call_once_with_timeout(node_id, node, operation, remaining)
+            }
         }
     }
 
@@ -216,6 +697,16 @@ impl ClusterTransport {
         operation: Operation,
     ) -> Result<ResponseBody, TransportError> {
         let timeout = operation_timeout(&operation, self.timeout);
+        self.call_once_with_timeout(node_id, node, operation, timeout)
+    }
+
+    fn call_once_with_timeout(
+        &self,
+        node_id: &NodeId,
+        node: &NodeConfig,
+        operation: Operation,
+        timeout: Duration,
+    ) -> Result<ResponseBody, TransportError> {
         let request_id = RequestId::random();
         let request = Request {
             protocol_version: PROTOCOL_VERSION,
@@ -293,6 +784,7 @@ impl ClusterTransport {
             return Ok(false);
         }
         self.stage_managed_agent(node_id, node, cluster_id, &home)?;
+        self.sessions.invalidate(node_id.as_str());
         if let Err(error) = self.record_auto_update_receipt(node_id, node) {
             eprintln!(
                 "macluster: updated Agent on {node_id}, but could not save its local update receipt: {error}"
@@ -748,18 +1240,22 @@ impl NodeTransport for ClusterTransport {
         }
     }
 
+    fn invalidate_sessions(&self) {
+        self.sessions.invalidate_all();
+    }
+
     fn call(
         &self,
         node_id: &NodeId,
         node: &NodeConfig,
         operation: Operation,
     ) -> Result<ResponseBody, TransportError> {
-        let result = self.call_once(node_id, node, operation.clone());
+        let result = self.call_persistent(node_id, node, operation.clone());
         if !response_requires_agent_refresh(&operation, &result) {
             return result;
         }
         match self.try_auto_refresh_agent(node_id, node) {
-            Ok(true) => self.call_once(node_id, node, operation),
+            Ok(true) => self.call_persistent(node_id, node, operation),
             Ok(false) => result,
             Err(error) => {
                 eprintln!("macluster: automatic Agent update on {node_id} deferred: {error}");
@@ -1684,7 +2180,7 @@ mod tests {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         assert!(args.iter().any(|arg| arg == "-oControlMaster=auto"));
-        assert!(args.iter().any(|arg| arg == "-oControlPersist=10"));
+        assert!(args.iter().any(|arg| arg == "-oControlPersist=300"));
         assert!(args.iter().any(|arg| arg == "-oStrictHostKeyChecking=yes"));
         assert!(
             args.iter()
@@ -1840,5 +2336,19 @@ mod tests {
         let result = run_child_bounded(command, None, Duration::from_millis(40));
         assert!(matches!(result, Err(TransportError::Timeout)));
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn config_reload_invalidates_cached_session_generation() {
+        let pool = AgentSessionPool::default();
+        let node = node(Transport::Ssh, "/usr/local/bin/macluster");
+        let config_path = PathBuf::from("/tmp/macluster-reload-test.toml");
+        let gen0 = pool.config_generation();
+        let fp0 = SessionFingerprint::new(&node, &config_path, gen0);
+        pool.invalidate_all();
+        let gen1 = pool.config_generation();
+        assert_ne!(gen0, gen1);
+        let fp1 = SessionFingerprint::new(&node, &config_path, gen1);
+        assert_ne!(fp0, fp1);
     }
 }

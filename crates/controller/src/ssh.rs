@@ -12,7 +12,7 @@ use macluster_protocol::framing::sha256_hex;
 use thiserror::Error;
 
 const SOCKET_PATH_LIMIT: usize = 100;
-const CONTROL_PERSIST: &str = "10";
+const CONTROL_PERSIST: &str = "300";
 const CONTROL_PATH_TOKEN_LEN: usize = "%C".len();
 const OPENSSH_CONTROL_HASH_LEN: usize = 40;
 const OPENSSH_CONTROL_SUFFIX_LEN: usize = 17;

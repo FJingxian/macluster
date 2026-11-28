@@ -198,6 +198,25 @@ pub fn serve_stdio_with_config_path<R: Read, W: Write>(
     )
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ConfigFileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+fn config_file_stamp(path: &Path) -> Option<ConfigFileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::metadata(path).ok()?;
+    Some(ConfigFileStamp {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
+}
+
 fn serve_stdio_inner<R: Read, W: Write>(
     input: &mut R,
     output: &mut W,
@@ -206,14 +225,41 @@ fn serve_stdio_inner<R: Read, W: Write>(
     local_node_id: &str,
     config_path: Option<&Path>,
 ) -> Result<(), AgentError> {
-    let Some(request) =
+    let mut active_config = config.clone();
+    let mut config_stamp = config_path.and_then(config_file_stamp);
+    while let Some(request) =
         read_frame::<_, Request>(input).map_err(|error| AgentError::State(error.to_string()))?
-    else {
-        return Ok(());
-    };
-    let response =
-        handle_request_with_config_path(request, config, state_dir, local_node_id, config_path);
-    write_frame(output, &response).map_err(|error| AgentError::State(error.to_string()))?;
+    {
+        if let Some(path) = config_path {
+            let current_stamp = config_file_stamp(path);
+            if current_stamp != config_stamp {
+                let text = fs::read_to_string(path).map_err(|error| {
+                    AgentError::State(format!(
+                        "failed to reload agent config {}: {error}",
+                        path.display()
+                    ))
+                })?;
+                active_config = ClusterConfig::parse(&text).map_err(|error| {
+                    AgentError::State(format!(
+                        "failed to parse reloaded agent config {}: {error}",
+                        path.display()
+                    ))
+                })?;
+                config_stamp = current_stamp;
+            }
+        }
+        let response = handle_request_with_config_path(
+            request,
+            &active_config,
+            state_dir,
+            local_node_id,
+            config_path,
+        );
+        write_frame(output, &response).map_err(|error| AgentError::State(error.to_string()))?;
+        output
+            .flush()
+            .map_err(|error| AgentError::State(error.to_string()))?;
+    }
     Ok(())
 }
 
@@ -4951,6 +4997,111 @@ execution_uid = 501
             Err(ProtocolError::Failed(_))
         ));
         assert_eq!(read_store(&root).unwrap().controller, Some(controller));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serve_stdio_reloads_replaced_config_between_requests() {
+        struct SwapConfigReader {
+            first: Vec<u8>,
+            second: Vec<u8>,
+            pos: usize,
+            swapped: bool,
+            config_path: PathBuf,
+            updated_toml: String,
+        }
+
+        impl std::io::Read for SwapConfigReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.swapped && self.pos >= self.first.len() {
+                    let tmp = self.config_path.with_extension("toml.new");
+                    fs::write(&tmp, &self.updated_toml)?;
+                    fs::rename(&tmp, &self.config_path)?;
+                    self.swapped = true;
+                    self.pos = 0;
+                }
+                let src = if self.swapped {
+                    &self.second
+                } else {
+                    &self.first
+                };
+                if self.pos >= src.len() {
+                    return Ok(0);
+                }
+                let n = buf.len().min(src.len() - self.pos);
+                buf[..n].copy_from_slice(&src[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "macluster-agent-reload-{}-{}",
+            std::process::id(),
+            Id128::random()
+        ));
+        let shared = root.join("shared");
+        let state_dir = root.join("state");
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        let config_path = root.join("config.toml");
+
+        let initial_toml = format!(
+            "[cluster]\nname = \"reload\"\ndefault_queue = \"q\"\nshared_root = \"{}\"\nshare_uuid = \"00000000-0000-4000-8000-000000000001\"\nstorage_server = \"n1\"\nprotocol_version = 1\n[queues.q]\nnodes = [\"n1\"]\nscheduler = \"fifo\"\n[nodes.n1]\nhost = \"127.0.0.1\"\ntransport = \"ssh\"\n",
+            shared.display()
+        );
+        let updated_toml = initial_toml.replace("n1", "n2");
+        fs::write(&config_path, &initial_toml).unwrap();
+        let initial_config = ClusterConfig::parse(&initial_toml).unwrap();
+
+        let req1 = macluster_protocol::types::Request {
+            protocol_version: macluster_protocol::types::PROTOCOL_VERSION,
+            request_id: macluster_protocol::identifiers::RequestId::random(),
+            operation: macluster_protocol::types::Operation::Ping,
+        };
+        let req2 = macluster_protocol::types::Request {
+            protocol_version: macluster_protocol::types::PROTOCOL_VERSION,
+            request_id: macluster_protocol::identifiers::RequestId::random(),
+            operation: macluster_protocol::types::Operation::Ping,
+        };
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        macluster_protocol::framing::write_frame(&mut first, &req1).unwrap();
+        macluster_protocol::framing::write_frame(&mut second, &req2).unwrap();
+
+        let mut reader = SwapConfigReader {
+            first,
+            second,
+            pos: 0,
+            swapped: false,
+            config_path: config_path.clone(),
+            updated_toml,
+        };
+        let mut output = Vec::new();
+        serve_stdio_with_config_path(
+            &mut reader,
+            &mut output,
+            &initial_config,
+            &state_dir,
+            "n1",
+            &config_path,
+        )
+        .unwrap();
+
+        let mut cursor = std::io::Cursor::new(output);
+        let resp1: macluster_protocol::types::Response =
+            macluster_protocol::framing::read_frame(&mut cursor)
+                .unwrap()
+                .unwrap();
+        let resp2: macluster_protocol::types::Response =
+            macluster_protocol::framing::read_frame(&mut cursor)
+                .unwrap()
+                .unwrap();
+        assert!(matches!(resp1.result, Ok(ResponseBody::Pong)), "{resp1:?}");
+        assert!(
+            matches!(&resp2.result, Err(ProtocolError::Failed(message)) if message.contains("node 'n1' is absent from the active config")),
+            "{resp2:?}"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

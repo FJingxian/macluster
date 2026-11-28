@@ -1011,6 +1011,7 @@ impl RuntimeState {
         self.previous_digest = Some(old_digest);
         self.reloaded_affected_nodes = affected;
         self.digest = service.config.execution_digest().unwrap_or_default();
+        service.transport.invalidate_sessions();
         if scope.is_cluster_wide() {
             self.share_ready = None;
             self.next_share_probe = now;

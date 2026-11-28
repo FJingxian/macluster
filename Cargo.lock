@@ -581,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "macluster-agent"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "macluster-core",
@@ -594,7 +594,7 @@ dependencies = [
 
 [[package]]
 name = "macluster-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crossterm",
  "ed25519-dalek",
@@ -618,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "macluster-controller"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures-util",
  "libc",
@@ -632,7 +632,7 @@ dependencies = [
 
 [[package]]
 name = "macluster-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "macluster-protocol",
@@ -644,7 +644,7 @@ dependencies = [
 
 [[package]]
 name = "macluster-metrics"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "macluster-protocol",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "macluster-power-helper"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "macluster-core",
@@ -669,7 +669,7 @@ dependencies = [
 
 [[package]]
 name = "macluster-protocol"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ed25519-dalek",
  "libc",

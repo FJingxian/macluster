@@ -91,6 +91,22 @@ pub struct NfsMount {
     pub alias: Option<String>,
     #[serde(default)]
     pub allow_existing_contents: bool,
+    #[serde(default, skip_serializing_if = "NfsMountProfile::is_low_latency")]
+    pub profile: NfsMountProfile,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NfsMountProfile {
+    #[default]
+    LowLatency,
+    Bulk,
+}
+
+impl NfsMountProfile {
+    pub fn is_low_latency(&self) -> bool {
+        *self == Self::LowLatency
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -412,8 +428,8 @@ fn valid_node_id(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        NfsAdminOperation, NfsAdminRequest, NfsExportCleanup, NfsMount, validate_export_transition,
-        validate_path,
+        NfsAdminOperation, NfsAdminRequest, NfsExportCleanup, NfsMount, NfsMountProfile,
+        validate_export_transition, validate_path,
     };
 
     #[test]
@@ -516,6 +532,7 @@ mod tests {
                     share_uuid: "79b24deb-6e78-5720-aaee-1ff0fb8d35f4".into(),
                     alias: None,
                     allow_existing_contents: false,
+                    profile: NfsMountProfile::LowLatency,
                 }],
             },
         };
@@ -524,6 +541,19 @@ mod tests {
         let encoded = serde_json::to_vec(&request).unwrap();
         let decoded: NfsAdminRequest = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded, request);
+    }
+
+    #[test]
+    fn legacy_mount_without_a_profile_defaults_to_low_latency() {
+        let mount: NfsMount = serde_json::from_value(serde_json::json!({
+            "source": "192.0.2.1:/Users/Shared/macluster",
+            "target": "/Users/Shared/macluster",
+            "share_uuid": "79b24deb-6e78-5720-aaee-1ff0fb8d35f4",
+            "alias": null,
+            "allow_existing_contents": false
+        }))
+        .unwrap();
+        assert_eq!(mount.profile, NfsMountProfile::LowLatency);
     }
 
     #[test]
@@ -547,6 +577,7 @@ mod tests {
                         share_uuid: uuid.into(),
                         alias: None,
                         allow_existing_contents: false,
+                        profile: NfsMountProfile::LowLatency,
                     }],
                 },
             };
@@ -564,6 +595,7 @@ mod tests {
                     share_uuid: "79b24deb-6e78-5720-aaee-1ff0fb8d35f4".into(),
                     alias: None,
                     allow_existing_contents: true,
+                    profile: NfsMountProfile::LowLatency,
                 }],
             },
         };
@@ -746,6 +778,7 @@ mod tests {
                     share_uuid: "79b24deb-6e78-5720-aaee-1ff0fb8d35f4".into(),
                     alias: None,
                     allow_existing_contents: false,
+                    profile: NfsMountProfile::LowLatency,
                 }],
             },
         };
@@ -764,6 +797,7 @@ mod tests {
                     share_uuid: "79b24deb-6e78-5720-aaee-1ff0fb8d35f4".into(),
                     alias: None,
                     allow_existing_contents: false,
+                    profile: NfsMountProfile::LowLatency,
                 }],
             },
         }

@@ -27,7 +27,7 @@ use macluster_protocol::control::{ControllerHello, ControllerLifecycle};
 use macluster_protocol::{
     control::MaintenanceScope,
     identifiers::{Id128, NodeId},
-    nfs_admin::{NfsAlias, NfsExportCleanup, NfsMount},
+    nfs_admin::{NfsAlias, NfsExportCleanup, NfsMount, NfsMountProfile},
     types::{
         ControllerEpoch, INTERACTIVE_PTY_FEATURE, JobMode, JobRecord, JobSnapshotUpload, JobState,
         NfsShareMarker, Operation, ProtocolError, ResponseBody, SNAPSHOT_UPLOAD_CHUNK_BYTES,
@@ -881,6 +881,18 @@ impl RuntimeState {
         {
             blockers.push("a fan-control operation is still in flight".into());
         }
+        for (node_id, node) in &self.nodes {
+            if node.nfs_reconcile_in_flight.is_some() {
+                blockers.push(format!(
+                    "node {node_id} has an NFS configuration reconciliation in flight"
+                ));
+            }
+            if node.smb_reconcile_in_flight.is_some() {
+                blockers.push(format!(
+                    "node {node_id} has an SMB configuration reconciliation in flight"
+                ));
+            }
+        }
         let deferred_nodes = scope
             .deferred_unreachable_nodes()
             .iter()
@@ -1687,6 +1699,7 @@ impl RuntimeState {
             return Ok(());
         };
         if !service.dispatch_allowed()
+            || service.maintenance_scope.is_some()
             || service.node_is_maintenance_scoped(node_id)
             || runtime.in_flight.is_some()
             || runtime.nfs_reconcile_in_flight.is_some()
@@ -1837,6 +1850,7 @@ impl RuntimeState {
                 share_uuid: entry.share_uuid.clone(),
                 alias: None,
                 allow_existing_contents: false,
+                profile: NfsMountProfile::LowLatency,
             })
             .collect::<Vec<_>>();
         let client_aliases = cleanup
@@ -1977,7 +1991,8 @@ impl RuntimeState {
             runtime.smb_reconcile_in_flight.is_some()
                 || runtime.in_flight.is_some()
                 || runtime.pending_start.is_some()
-        }) || service.node_is_maintenance_scoped(node_id)
+        }) || service.maintenance_scope.is_some()
+            || service.node_is_maintenance_scoped(node_id)
         {
             return Ok(());
         }
@@ -5269,6 +5284,32 @@ scheduler = "fifo"
         assert!(runtime.nodes["worker"].in_flight.is_none());
         assert!(operations.lock().unwrap().is_empty());
 
+        let login = runtime.nodes.get_mut("login").unwrap();
+        login.status = Some(NodeStatusCache {
+            online: true,
+            occupied: false,
+            sampled_at: now,
+        });
+        login.health = Some(NodeHealthCache {
+            valid: true,
+            ready: true,
+            job_storage_ready: true,
+            ready_shares: BTreeSet::new(),
+            agent_current: true,
+            interactive_pty: false,
+            namespaced_jobs: false,
+            logical_cpus: Some(8),
+            sampled_at: now,
+            retry_at: now,
+        });
+        runtime
+            .schedule_nfs_reconciliation(&service, "login")
+            .unwrap();
+        assert!(
+            operations.lock().unwrap().is_empty(),
+            "every config-writing reconciliation must pause during any maintenance scope"
+        );
+
         drop(runtime);
         drop(service);
         std::fs::remove_dir_all(root).unwrap();
@@ -6743,6 +6784,11 @@ scheduler = "fifo"
                 sampled_at: now,
             });
         }
+        runtime
+            .nodes
+            .get_mut("node-001")
+            .unwrap()
+            .nfs_reconcile_in_flight = Some(17);
         let active = runtime
             .maintenance_blockers(&service, &MaintenanceScope::Cluster)
             .unwrap();
@@ -6750,6 +6796,11 @@ scheduler = "fifo"
             active
                 .iter()
                 .any(|blocker| blocker.contains("job 1 is Running"))
+        );
+        assert!(
+            active
+                .iter()
+                .any(|blocker| blocker.contains("NFS configuration reconciliation"))
         );
 
         service
@@ -6773,6 +6824,11 @@ scheduler = "fifo"
             .storage
             .set_log_sync_pending(submitted.id, false)
             .unwrap();
+        runtime
+            .nodes
+            .get_mut("node-001")
+            .unwrap()
+            .nfs_reconcile_in_flight = None;
         assert!(
             runtime
                 .maintenance_blockers(&service, &MaintenanceScope::Cluster)

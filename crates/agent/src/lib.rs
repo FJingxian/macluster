@@ -20,7 +20,7 @@ use std::{
 };
 
 use macluster_core::{
-    config::{ClusterConfig, NodeConfig, ShareConfig},
+    config::{ClusterConfig, NodeConfig, ShareConfig, Transport},
     smb_credentials_state::{
         NodeKeychainState, credential_needs_store, entry_key, record_generation, remove_endpoint,
     },
@@ -30,14 +30,15 @@ use macluster_protocol::{
     identifiers::{Id128, StartToken},
     nfs_admin::{
         MAX_NFS_ADMIN_REQUEST_BYTES, NFS_ADMIN_SERVICE_VERSION, NfsAdminOperation, NfsAdminReply,
-        NfsAdminRequest, NfsAlias, NfsExportCleanup, NfsMount,
+        NfsAdminRequest, NfsAlias, NfsExportCleanup, NfsMount, NfsMountProfile,
     },
     smb_credential::{SecretString, SmbCredentialProvision, SmbKeychainEndpoint},
     types::{
         ControllerEpoch, ExecutionStatus, FanControlStatus, FanHelperCommand, FanHelperResponse,
-        INTERACTIVE_PTY_FEATURE, JobMode, JobSnapshotUpload, JobSpec, JobState, NfsShareMarker,
-        NodeHealth, Operation, PROTOCOL_VERSION, ProtocolError, Request, Response, ResponseBody,
-        RuntimePhase, SNAPSHOT_UPLOAD_CHUNK_BYTES, SnapshotRef, SnapshotUpload, StartResult,
+        FanPolicy, INTERACTIVE_PTY_FEATURE, JobMode, JobSnapshotUpload, JobSpec, JobState,
+        NfsShareMarker, NodeHealth, Operation, PROTOCOL_VERSION, ProtocolError, Request, Response,
+        ResponseBody, RuntimePhase, SNAPSHOT_UPLOAD_CHUNK_BYTES, SnapshotRef, SnapshotUpload,
+        StartResult,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -438,9 +439,7 @@ fn handle_operation_with_config_path(
         } => {
             cancel_job(controller, start_token, job_id, force, state_dir).map(|_| ResponseBody::Ack)
         }
-        Operation::QueryFanPolicy => {
-            fan_helper_command(FanHelperCommand::Status).map(ResponseBody::FanControl)
-        }
+        Operation::QueryFanPolicy => query_fan_status().map(ResponseBody::FanControl),
         Operation::SetFanPolicy { policy } => {
             fan_helper_command(FanHelperCommand::Set { policy }).map(ResponseBody::FanControl)
         }
@@ -496,6 +495,11 @@ fn desired_client_nfs_mounts(
             share_uuid: config.share_uuid.clone(),
             alias: None,
             allow_existing_contents: false,
+            profile: if server.transport == Transport::Storage {
+                NfsMountProfile::Bulk
+            } else {
+                NfsMountProfile::LowLatency
+            },
         });
     }
     for share in config.shares.values() {
@@ -513,9 +517,15 @@ fn desired_client_nfs_mounts(
             source: format!("{}:{}", server.host, share.source_root.display()),
             target: share.mount_root.to_string_lossy().into_owned(),
             share_uuid: share.share_uuid.clone(),
-            alias: (share.source_root != share.mount_root)
+            alias: (server.transport != Transport::Storage
+                && share.source_root != share.mount_root)
                 .then(|| share.source_root.to_string_lossy().into_owned()),
             allow_existing_contents: share.allow_existing_contents,
+            profile: if server.transport == Transport::Storage {
+                NfsMountProfile::Bulk
+            } else {
+                NfsMountProfile::LowLatency
+            },
         });
     }
     Ok(mounts)
@@ -1278,6 +1288,28 @@ fn fan_helper_command(command: FanHelperCommand) -> Result<FanControlStatus, Pro
     }
     validate_fan_helper_policy(command, &response.status).map_err(ProtocolError::Failed)?;
     Ok(response.status)
+}
+
+fn query_fan_status() -> Result<FanControlStatus, ProtocolError> {
+    query_fan_status_with(|| fan_helper_command(FanHelperCommand::Status))
+}
+
+fn query_fan_status_with(
+    query: impl FnOnce() -> Result<FanControlStatus, ProtocolError>,
+) -> Result<FanControlStatus, ProtocolError> {
+    match query() {
+        Ok(status) => Ok(status),
+        Err(ProtocolError::Failed(message)) => Ok(FanControlStatus {
+            policy: FanPolicy::System,
+            supported: false,
+            active: false,
+            average_temperature_deci_celsius: None,
+            actual_rpm: None,
+            target_rpm: None,
+            message: Some(message),
+        }),
+        Err(error) => Err(error),
+    }
 }
 
 fn validate_fan_helper_policy(
@@ -3513,6 +3545,24 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_fan_helper_is_not_a_fatal_status_query_error() {
+        let status = query_fan_status_with(|| {
+            Err(ProtocolError::Failed(
+                "fan helper is unavailable: Connection refused (os error 61)".into(),
+            ))
+        })
+        .unwrap();
+
+        assert_eq!(status.policy, FanPolicy::System);
+        assert!(!status.supported);
+        assert!(!status.active);
+        assert_eq!(
+            status.message.as_deref(),
+            Some("fan helper is unavailable: Connection refused (os error 61)")
+        );
+    }
+
+    #[test]
     fn supported_fan_policy_must_match_the_requested_policy() {
         let status = FanControlStatus {
             policy: FanPolicy::System,
@@ -3741,6 +3791,20 @@ transport = "ssh"
     #[test]
     fn nfs_reconciliation_mount_plan_includes_primary_and_remote_named_shares_only() {
         let mut config = nfs_reconcile_config();
+        config.nodes.insert(
+            "nas".into(),
+            NodeConfig {
+                host: "192.0.2.5".into(),
+                transport: Transport::Storage,
+                remote_binary: String::new(),
+                ssh_user: None,
+                ssh_port: None,
+                ssh_identity_file: None,
+                remote_config: None,
+                machine_uuid: None,
+                execution_uid: None,
+            },
+        );
         config.shares.insert(
             "smb".into(),
             ShareConfig {
@@ -3753,15 +3817,31 @@ transport = "ssh"
                 allow_existing_contents: false,
             },
         );
+        config.shares.insert(
+            "external".into(),
+            ShareConfig {
+                protocol: macluster_core::storage_uri::StorageProtocol::Nfs,
+                server: "nas".parse().unwrap(),
+                source_root: "/srv/external".into(),
+                mount_root: "/mnt/external".into(),
+                share_uuid: "00000000-0000-4000-8000-000000000007".into(),
+                smb_user: None,
+                allow_existing_contents: false,
+            },
+        );
         let mounts = desired_client_nfs_mounts(&config, "worker").unwrap();
 
-        assert_eq!(mounts.len(), 2);
+        assert_eq!(mounts.len(), 3);
         assert_eq!(mounts[0].source, "192.0.2.1:/srv/primary");
         assert_eq!(mounts[0].target, "/mnt/primary");
         assert_eq!(mounts[0].share_uuid, TEST_SHARE_UUID);
         assert_eq!(mounts[1].source, "192.0.2.1:/srv/data");
         assert_eq!(mounts[1].target, "/mnt/data");
         assert_eq!(mounts[1].alias.as_deref(), Some("/srv/data"));
+        assert_eq!(mounts[2].source, "192.0.2.5:/srv/external");
+        assert_eq!(mounts[2].target, "/mnt/external");
+        assert_eq!(mounts[2].alias, None);
+        assert_eq!(mounts[2].profile, NfsMountProfile::Bulk);
     }
 
     #[test]
@@ -3774,6 +3854,7 @@ transport = "ssh"
             share_uuid: "00000000-0000-4000-8000-000000000009".into(),
             alias: None,
             allow_existing_contents: false,
+            profile: NfsMountProfile::LowLatency,
         }];
         let obsolete_aliases = vec![NfsAlias {
             path: "/srv/data".into(),
@@ -3811,6 +3892,7 @@ transport = "ssh"
                 share_uuid: "00000000-0000-4000-8000-000000000009".into(),
                 alias: None,
                 allow_existing_contents: false,
+                profile: NfsMountProfile::LowLatency,
             }],
             vec![NfsAlias {
                 path: "/srv/data".into(),

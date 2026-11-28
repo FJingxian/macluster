@@ -901,6 +901,7 @@ fn cleanup_address_nfs(
             share_uuid: request.share_uuid.clone(),
             alias: None,
             allow_existing_contents: false,
+            profile: request.profile,
         })
         .collect::<Vec<_>>();
     let aliases = aliases
@@ -1760,6 +1761,7 @@ mod tests {
             share_uuid: "unreadable-marker".into(),
             label: "stale shared root".into(),
             allow_existing_contents: false,
+            profile: macluster_protocol::nfs_admin::NfsMountProfile::LowLatency,
         };
         let script = address_unmount_script(&[request], &[])
             .replace("/sbin/mount", &shell_quote(&fake_mount.to_string_lossy()))

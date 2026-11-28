@@ -1,4 +1,4 @@
-use macluster_protocol::control::ClientDescriptor;
+use macluster_protocol::{control::ClientDescriptor, nfs_admin::NfsMountProfile};
 use std::{
     collections::BTreeSet,
     io::{self, IsTerminal},
@@ -6,7 +6,7 @@ use std::{
     process::Command,
 };
 
-use crate::nfs_recovery::{NFS_MOUNT_LOCK_PATH, NFS_MOUNT_OPTIONS, NFS_MOUNT_TIMEOUT_SECS};
+use crate::nfs_recovery::{NFS_MOUNT_LOCK_PATH, NFS_MOUNT_TIMEOUT_SECS, nfs_mount_options};
 use crate::node_admin::shell_quote;
 
 const HELPER_ROOT: &str = "/Library/PrivilegedHelperTools";
@@ -29,6 +29,7 @@ struct ClientMount {
     logical_target: String,
     alias_suffix: Option<String>,
     share_uuid: String,
+    profile: NfsMountProfile,
 }
 
 impl ClientMount {
@@ -63,6 +64,7 @@ fn mounts(descriptor: &ClientDescriptor, client_ip: &str) -> Vec<ClientMount> {
             logical_target: descriptor.primary_mount_root.clone(),
             alias_suffix: None,
             share_uuid: descriptor.cluster_uuid.clone(),
+            profile: NfsMountProfile::LowLatency,
         });
     }
     mounts.extend(
@@ -79,6 +81,11 @@ fn mounts(descriptor: &ClientDescriptor, client_ip: &str) -> Vec<ClientMount> {
                 logical_target: share.mount_root.clone(),
                 alias_suffix: None,
                 share_uuid: share.share_uuid.clone(),
+                profile: if share.server_host == descriptor.primary_source_host {
+                    NfsMountProfile::LowLatency
+                } else {
+                    NfsMountProfile::Bulk
+                },
             }),
     );
     mounts
@@ -175,7 +182,7 @@ fn client_mount_script(
                 "if [ -L {target_arg} ]; then echo 'macluster client mount target is a symlink' >&2; exit 1; fi\nif [ -e {target_arg} ] && [ ! -d {target_arg} ]; then echo 'macluster client mount target is not a directory' >&2; exit 1; fi\nif /sbin/mount | /usr/bin/grep -F {mounted_target} >/dev/null 2>&1; then\n  if ! /sbin/mount | /usr/bin/grep -F {expected_mount} >/dev/null 2>&1; then\n    echo 'macluster client mount target is already mounted from a different source; refusing to replace it' >&2\n    exit 1\n  fi\nelse\n  /bin/mkdir -p {target_arg}\n  /usr/bin/lockf -t {mount_timeout} -k -w {mount_lock} /sbin/mount_nfs -o {mount_options} {source_arg} {target_arg}\nfi\n",
                 mount_timeout = NFS_MOUNT_TIMEOUT_SECS,
                 mount_lock = NFS_MOUNT_LOCK_PATH,
-                mount_options = NFS_MOUNT_OPTIONS,
+                mount_options = nfs_mount_options(mount.profile),
             ));
         } else if mount.is_smb() {
             let logical = shell_quote(&mount.logical_target);
@@ -647,7 +654,7 @@ mod tests {
         client_mount_script, client_remove_script, distinct_mount_layouts, missing_mounts,
         mount_layout_matches, overlay_targets, retired_mounts,
     };
-    use crate::nfs_recovery::NFS_MOUNT_OPTIONS;
+    use crate::nfs_recovery::{NFS_BULK_MOUNT_OPTIONS, NFS_MOUNT_OPTIONS};
     use macluster_protocol::control::{
         ClientDescriptor, ClientQueueDescriptor, ClientShareDescriptor,
     };
@@ -720,6 +727,28 @@ mod tests {
         assert!(script.contains("192.0.2.1:/opt/homebrew"));
         assert!(script.contains("/Library/LaunchDaemons/org.macluster.client-mount."));
         assert!(script.contains(&format!("/sbin/mount_nfs -o {NFS_MOUNT_OPTIONS}")));
+    }
+
+    #[test]
+    fn external_nfs_storage_uses_the_bulk_mount_profile() {
+        let mut descriptor = descriptor();
+        descriptor.shares.push(ClientShareDescriptor {
+            id: "external".into(),
+            server: "storage".parse().unwrap(),
+            protocol: "nfs".into(),
+            server_host: "192.0.2.20".into(),
+            source_root: "/srv/data".into(),
+            mount_root: "/Volumes/data".into(),
+            share_uuid: "d1b78e86-9526-43d2-a91d-b4cf07fa8836".into(),
+            smb_user: None,
+        });
+        let script = client_mount_script(
+            "f779bcf5-ea85-5caa-9579-74b395f3cce5",
+            &descriptor,
+            None,
+            "192.0.2.10",
+        );
+        assert!(script.contains(&format!("/sbin/mount_nfs -o {NFS_BULK_MOUNT_OPTIONS}")));
     }
 
     #[test]

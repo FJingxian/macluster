@@ -53,7 +53,7 @@ use macluster_protocol::{
     identifiers::{Id128, NodeId, QueueName},
     nfs_admin::{
         NFS_ADMIN_SERVICE_VERSION, NfsAdminOperation, NfsAdminReply, NfsAdminRequest, NfsAlias,
-        NfsExportCleanup, NfsMount,
+        NfsExportCleanup, NfsMount, NfsMountProfile,
     },
     smb_credential::{
         SMB_CREDENTIAL_SERVICE_VERSION, SmbCredentialKey, SmbCredentialOperation,
@@ -68,7 +68,7 @@ use macluster_protocol::{
 use serde::{Deserialize, Serialize};
 
 use crate::control_client::{ControlClient, ControlClientError};
-use crate::nfs_recovery::{NFS_MOUNT_LOCK_PATH, NFS_MOUNT_OPTIONS, NFS_MOUNT_TIMEOUT_SECS};
+use crate::nfs_recovery::{NFS_MOUNT_LOCK_PATH, NFS_MOUNT_TIMEOUT_SECS, nfs_mount_options};
 
 pub(crate) type AppResult<T> = Result<T, (i32, String)>;
 
@@ -77,6 +77,7 @@ const REMOTE_FACTS_SSH_ATTEMPTS: usize = 2;
 const REMOTE_FACTS_SSH_RETRY_DELAY: Duration = Duration::from_millis(250);
 const NFS_SOURCE_PREFLIGHT_LIMIT: Duration = Duration::from_secs(5);
 const MAINTENANCE_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+const MAINTENANCE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const NFS_EXPORTS_PATH: &str = "/etc/exports";
 const NFS_EXPORTS_TEMP_PATH: &str = "/etc/exports.macluster.tmp";
 const NFS_EXPORTS_BACKUP_PATH: &str = "/etc/exports.macluster.bak";
@@ -91,7 +92,7 @@ const NFS_ADMIN_VERSION_PATH: &str =
 /// Bump when the root-owned NFS admin implementation changes. This revision
 /// is independent from the wire protocol version and forces helper refreshes
 /// on every affected Mac.
-const NFS_ADMIN_CLI_REVISION: &str = "nfs-admin-18";
+const NFS_ADMIN_CLI_REVISION: &str = "nfs-admin-19";
 const POWER_HELPER_REVISION: &str = "power-4";
 const NFS_ADMIN_SOCKET_PATH: &str = "/var/run/org.macluster.nfs-admin.sock";
 const NFS_CLIENT_SUDOERS_PATH: &str = "/private/etc/sudoers.d/macluster_nfs_client";
@@ -120,11 +121,30 @@ const INTERACTIVE_SSH_OPTIONS: &[&str] = &[
 ];
 const ADMIN_COMMAND_LIMIT: Duration = Duration::from_secs(300);
 const LOCAL_ADMIN_SCRIPT_LIMIT: Duration = Duration::from_secs(60);
-const REMOVAL_IDENTITY_TIMEOUT: Duration = Duration::from_secs(2);
+const REMOVAL_IDENTITY_TIMEOUT: Duration = Duration::from_secs(5);
+const REMOVAL_VERIFICATION_ATTEMPTS: usize = 2;
+const REMOVAL_VERIFICATION_RETRY_DELAY: Duration = Duration::from_millis(250);
+const REMOVAL_AGENT_STATE_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
 const ADMIN_TIMEOUT: &str = "administrator command timed out";
 const MOUNT_HOLDER_LIMIT: usize = 12;
+const MAX_NODE_PROBE_WORKERS: usize = 16;
 const MAX_HELPER_REFRESH_WORKERS: usize = 8;
 static INTERACTIVE_ADMIN_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Deserialize)]
+struct RemovalAgentStateProbe {
+    #[serde(default)]
+    active: Option<RemovalAgentRecordProbe>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemovalAgentRecordProbe {
+    phase: RuntimePhase,
+    #[serde(default)]
+    terminal_state: Option<macluster_protocol::types::JobState>,
+    #[serde(default)]
+    log_sync_pending: bool,
+}
 
 const MAINTENANCE_WAIT_LIMIT: Duration = Duration::from_secs(300);
 
@@ -513,6 +533,27 @@ fn acquire_node_maintenance_scoped(
     acquire_node_maintenance(&config_path, &state_dir, operation)
 }
 
+fn saved_maintenance_matches_active(
+    saved: &MaintenanceClientState,
+    binding_digest: &str,
+    operation: &str,
+    scope: &MaintenanceScope,
+    active: &MaintenanceStatus,
+) -> bool {
+    saved.binding_digest == binding_digest
+        && saved.operation == operation
+        && saved.scope == *scope
+        && saved.operation_id == active.ticket.operation_id
+        && saved.scope == active.scope
+}
+
+fn orphaned_maintenance_can_be_aborted(status: &MaintenanceStatus) -> bool {
+    matches!(
+        status.phase,
+        MaintenancePhase::Ready | MaintenancePhase::Draining
+    )
+}
+
 fn try_acquire_live_maintenance(
     config_path: &Path,
     state_dir: &Path,
@@ -605,7 +646,64 @@ fn try_acquire_live_maintenance(
     let current_journal_digest =
         sha256_hex(&journal_bytes).map_err(|error| (1, error.to_string()))?;
     let state_path = state_dir.join("maintenance-client.json");
-    let state = match read_maintenance_client_state(&state_path)? {
+    let saved_state = read_maintenance_client_state(&state_path)?;
+    let active_before_start = match client
+        .request(ControlCommand::InspectMaintenance)
+        .map_err(control_client_error)?
+    {
+        ControlPayload::Maintenance(status) => status,
+        _ => {
+            return Err((
+                1,
+                "controller returned an invalid maintenance status".into(),
+            ));
+        }
+    };
+    if let Some(active) = active_before_start.as_ref()
+        && !saved_state.as_ref().is_some_and(|saved| {
+            saved_maintenance_matches_active(
+                saved,
+                binding.binding_digest(),
+                operation,
+                &scope,
+                active,
+            )
+        })
+    {
+        if !orphaned_maintenance_can_be_aborted(active) {
+            return Err((
+                1,
+                format!(
+                    "controller maintenance {} is already applying a config change without a matching local recovery record; refusing to abort it automatically",
+                    active.ticket.operation_id
+                ),
+            ));
+        }
+        match client
+            .request(ControlCommand::AbortMaintenance {
+                ticket: active.ticket.clone(),
+            })
+            .map_err(control_client_error)?
+        {
+            ControlPayload::Maintenance(None) => {}
+            _ => {
+                return Err((
+                    1,
+                    "controller did not retire the orphaned maintenance ticket".into(),
+                ));
+            }
+        }
+        client = ControlClient::connect(&binding, MAINTENANCE_CONTROL_TIMEOUT)
+            .map_err(control_client_error)?;
+        client
+            .set_timeouts(MAINTENANCE_CONTROL_TIMEOUT)
+            .map_err(control_client_error)?;
+        eprintln!(
+            "Recovered orphaned controller maintenance {} before starting {operation}.",
+            active.ticket.operation_id
+        );
+    }
+    let state = match saved_state {
         Some(state)
             if state.binding_digest == binding.binding_digest()
                 && state.operation == operation
@@ -904,7 +1002,7 @@ fn wait_for_live_maintenance(
                     ));
                 }
                 progress.update("controller", &[]);
-                thread::sleep(Duration::from_millis(250));
+                thread::sleep(MAINTENANCE_POLL_INTERVAL);
                 continue;
             }
             Err(error) => return Err(control_client_error(error)),
@@ -983,7 +1081,7 @@ fn wait_for_live_maintenance(
                 ),
             ));
         }
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(MAINTENANCE_POLL_INTERVAL);
     }
 }
 
@@ -1130,7 +1228,7 @@ fn retry_maintenance_completion(
             ));
         }
         progress.update("finalizing", &[]);
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(MAINTENANCE_POLL_INTERVAL);
     }
 }
 
@@ -2885,9 +2983,7 @@ struct AgentHelperRefreshPending {
 }
 
 pub(crate) fn current_agent_sha256() -> AppResult<String> {
-    let executable = std::env::current_exe().map_err(io_error)?;
-    let executable = executable.canonicalize().map_err(io_error)?;
-    local_sha256(&executable)
+    crate::service::current_executable_build_id().map_err(|error| (1, error.to_string()))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -3203,7 +3299,7 @@ fn bounded_legacy_agent_probes(
     nodes: Vec<(String, NodeConfig)>,
     current_digest: &str,
 ) -> Vec<(String, AgentBuildState)> {
-    const MAX_PROBES: usize = 4;
+    const MAX_PROBES: usize = MAX_NODE_PROBE_WORKERS;
     let queue = Mutex::new(VecDeque::from(nodes));
     let worker_count = MAX_PROBES.min(queue.lock().map_or(0, |queue| queue.len()));
     std::thread::scope(|scope| {
@@ -3305,7 +3401,7 @@ fn bounded_agent_feature_probes(
     config: &ClusterConfig,
     confirmed_offline: &BTreeSet<String>,
 ) -> Vec<String> {
-    const MAX_PROBES: usize = 4;
+    const MAX_PROBES: usize = MAX_NODE_PROBE_WORKERS;
     let queue = Mutex::new(
         config
             .nodes
@@ -6394,6 +6490,47 @@ fn read_config_backup_for_digest(
     Ok(None)
 }
 
+fn read_config_backup_for_operation(
+    config_path: &Path,
+    operation_id: &str,
+) -> AppResult<Option<ClusterConfig>> {
+    Id128::parse(operation_id)
+        .map_err(|error| (1, format!("node operation has an invalid ID: {error}")))?;
+    let file_name = config_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config");
+    let backup = config_path.with_file_name(format!("{file_name}.macluster-{operation_id}.bak"));
+    let metadata = match fs::symlink_metadata(&backup) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error(error)),
+    };
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 4 * 1024 * 1024
+    {
+        return Err((
+            1,
+            format!(
+                "node operation config backup {} is not a safe regular file",
+                backup.display()
+            ),
+        ));
+    }
+    let bytes = fs::read(&backup).map_err(io_error)?;
+    let source = std::str::from_utf8(&bytes).map_err(|error| {
+        (
+            1,
+            format!("node operation config backup is not valid UTF-8: {error}"),
+        )
+    })?;
+    ClusterConfig::parse(source).map(Some).map_err(|error| {
+        (
+            1,
+            format!("node operation config backup is invalid: {error}"),
+        )
+    })
+}
+
 fn same_pending_share_topology(
     current: &ClusterConfig,
     previous: &ClusterConfig,
@@ -6437,11 +6574,39 @@ fn remote_node_check(node: &NodeConfig, node_id: &str) -> AppResult<NodeCheck> {
 
 pub(crate) fn read_remote_facts(node: &NodeConfig) -> AppResult<RemoteFacts> {
     let command = "printf 'OS='; /usr/bin/uname -s; printf 'ARCH='; /usr/bin/uname -m; printf 'VERSION='; /usr/bin/sw_vers -productVersion; printf 'UID='; /usr/bin/id -u; printf 'GID='; /usr/bin/id -g; printf 'HOME='; /usr/bin/printenv HOME; printf 'FREE_KB='; /bin/df -Pk \"$HOME\" | /usr/bin/tail -1 | /usr/bin/awk '{print $4}'";
-    let output = remote_facts_ssh_output(node, command)?;
+    let output = remote_facts_ssh_output(node, &command)?;
     if !output.status.success() {
         return Err((1, command_error("SSH preflight failed", &output)));
     }
     parse_remote_facts(&output)
+}
+
+fn read_remote_enrollment_facts(
+    node: &NodeConfig,
+    storage_host: &str,
+) -> AppResult<(RemoteFacts, String, Ipv4Addr)> {
+    let storage_host = shell_quote(storage_host);
+    let command = format!(
+        "printf 'OS='; /usr/bin/uname -s; printf 'ARCH='; /usr/bin/uname -m; printf 'VERSION='; /usr/bin/sw_vers -productVersion; printf 'UID='; /usr/bin/id -u; printf 'GID='; /usr/bin/id -g; printf 'HOME='; /usr/bin/printenv HOME; printf 'FREE_KB='; /bin/df -Pk \"$HOME\" | /usr/bin/tail -1 | /usr/bin/awk '{{print $4}}'; /usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice; interface=$(/sbin/route -n get {storage_host} 2>/dev/null | /usr/bin/awk '$1 == \"interface:\" {{ print $2; exit }}'); [ -n \"$interface\" ] || {{ echo 'route output did not include an interface' >&2; exit 1; }}; /sbin/ifconfig \"$interface\""
+    );
+    let output = remote_facts_ssh_output(node, &command)?;
+    if !output.status.success() {
+        return Err((1, command_error("SSH preflight failed", &output)));
+    }
+    let client_ip = parse_ifconfig_ipv4(&String::from_utf8_lossy(&output.stdout))
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            (
+                1,
+                "selected network interface has no usable IPv4 address".into(),
+            )
+        })?;
+    Ok((
+        parse_remote_facts(&output)?,
+        parse_remote_machine_uuid(&output)?,
+        client_ip,
+    ))
 }
 
 fn remote_facts_ssh_output(node: &NodeConfig, command: &str) -> AppResult<Output> {
@@ -6564,39 +6729,6 @@ fn apply_recovered_smb_users(
         )?;
     }
     Ok(candidate)
-}
-
-fn remote_route_ipv4(node: &NodeConfig, destination: &str) -> AppResult<Ipv4Addr> {
-    let route = shell_join(&["/sbin/route", "-n", "get", destination]);
-    let output = ssh_output(node, &route, None)?;
-    if !output.status.success() {
-        return Err((
-            1,
-            command_error("cannot inspect route to NFS server", &output),
-        ));
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let interface = text
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("interface: "))
-        .ok_or_else(|| (1, "route output did not include an interface".into()))?;
-    let command = shell_join(&["/sbin/ifconfig", interface]);
-    let output = ssh_output(node, &command, None)?;
-    if !output.status.success() {
-        return Err((
-            1,
-            command_error("cannot inspect selected network interface", &output),
-        ));
-    }
-    parse_ifconfig_ipv4(&String::from_utf8_lossy(&output.stdout))
-        .into_iter()
-        .next()
-        .ok_or_else(|| {
-            (
-                1,
-                "selected network interface has no usable IPv4 address".into(),
-            )
-        })
 }
 
 pub(crate) fn ensure_agent_capabilities(node: &NodeConfig) -> AppResult<()> {
@@ -6856,13 +6988,15 @@ pub(crate) fn remote_machine_uuid(node: &NodeConfig) -> AppResult<String> {
 }
 
 fn removal_remote_machine_uuid(node: &NodeConfig) -> AppResult<String> {
-    let output = ssh_output_with_timeout(
-        node,
-        "/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice",
-        None,
-        REMOVAL_IDENTITY_TIMEOUT,
-    )?;
-    parse_remote_machine_uuid(&output)
+    retry_removal_verification(|| {
+        let output = ssh_output_with_timeout(
+            node,
+            "/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice",
+            None,
+            REMOVAL_IDENTITY_TIMEOUT,
+        )?;
+        parse_remote_machine_uuid(&output)
+    })
 }
 
 fn parse_remote_machine_uuid(output: &Output) -> AppResult<String> {
@@ -7101,6 +7235,105 @@ pub(crate) struct PowerHelperSetup {
     legacy_migration: bool,
 }
 
+#[derive(Debug, Default, Eq, PartialEq)]
+struct PowerHelperProbe {
+    helper_digest: String,
+    plist_digest: String,
+    power_socket: String,
+    admin_version: String,
+    helper_metadata: String,
+    admin_socket: String,
+}
+
+const STABLE_HELPER_IDENTIFIER: &str = "org.macluster.macluster";
+const STABLE_ADHOC_HELPER_REQUIREMENT: &str =
+    "=designated => identifier \"org.macluster.macluster\"";
+
+struct StableSignedHelper {
+    path: PathBuf,
+}
+
+impl Drop for StableSignedHelper {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn stable_signed_helper_binary(source: &Path) -> Result<StableSignedHelper, String> {
+    let path = std::env::temp_dir().join(format!("macluster-signed-helper-{}", Id128::random()));
+    fs::copy(source, &path)
+        .map_err(|error| format!("cannot stage helper binary for stable signing: {error}"))?;
+    let existing_requirement = Command::new("/usr/bin/codesign")
+        .args(["-d", "-r-"])
+        .arg(source)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| {
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+        .unwrap_or_default();
+    let requirement_is_stable = existing_requirement.contains(STABLE_HELPER_IDENTIFIER)
+        && !existing_requirement
+            .to_ascii_lowercase()
+            .contains("cdhash h");
+    if !requirement_is_stable {
+        let sign = Command::new("/usr/bin/codesign")
+            .args([
+                "--force",
+                "--sign",
+                "-",
+                "--identifier",
+                STABLE_HELPER_IDENTIFIER,
+                "--requirements",
+                STABLE_ADHOC_HELPER_REQUIREMENT,
+            ])
+            .arg(&path)
+            .output()
+            .map_err(|error| format!("cannot run codesign for the privileged helper: {error}"))?;
+        if !sign.status.success() {
+            let _ = fs::remove_file(&path);
+            return Err(command_error(
+                "cannot apply a stable ad-hoc helper signature",
+                &sign,
+            ));
+        }
+    }
+    let verify = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict", "--verbose=2"])
+        .arg(&path)
+        .output()
+        .map_err(|error| format!("cannot verify the signed privileged helper: {error}"))?;
+    if !verify.status.success() {
+        let _ = fs::remove_file(&path);
+        return Err(command_error(
+            "stable ad-hoc helper signature verification failed",
+            &verify,
+        ));
+    }
+    Ok(StableSignedHelper { path })
+}
+
+fn parse_power_helper_probe(output: &str) -> PowerHelperProbe {
+    let mut probe = PowerHelperProbe::default();
+    for line in output.lines() {
+        match line.split_once('=') {
+            Some(("HELPER", value)) => probe.helper_digest = value.trim().to_owned(),
+            Some(("PLIST", value)) => probe.plist_digest = value.trim().to_owned(),
+            Some(("POWER_SOCKET", value)) => probe.power_socket = value.trim().to_owned(),
+            Some(("ADMIN_VERSION", value)) => probe.admin_version = value.trim().to_owned(),
+            Some(("HELPER_METADATA", value)) => probe.helper_metadata = value.trim().to_owned(),
+            Some(("ADMIN_SOCKET", value)) => probe.admin_socket = value.trim().to_owned(),
+            _ => {}
+        }
+    }
+    probe
+}
+
 fn new_power_helper_stage_id() -> String {
     Id128::random().to_string()
 }
@@ -7280,62 +7513,42 @@ fn prepare_power_helper_with_admin_revision(
             "unsupported NFS administrator CLI revision '{required_admin_revision}'"
         ));
     }
-    let unified_binary = select_local_binary(remote_arch).map_err(|(_, error)| error)?;
-    let digest = local_sha256(&unified_binary).map_err(|(_, error)| error)?;
+    let unified_source = select_local_binary(remote_arch).map_err(|(_, error)| error)?;
+    let signed_helper = stable_signed_helper_binary(&unified_source)?;
+    let unified_binary = &signed_helper.path;
+    let digest = local_sha256(unified_binary).map_err(|(_, error)| error)?;
     let plist = power_launch_daemon_plist(execution_uid);
-    let installed_digest = ssh_output(
-        node,
-        &shell_join(&["/usr/bin/shasum", "-a", "256", HELPER_PATH]),
-        None,
-    )
-    .map_err(|(_, error)| error)?;
-    let installed_plist = ssh_output(node, &shell_join(&["/bin/cat", POWER_LAUNCHD_PATH]), None)
-        .map_err(|(_, error)| error)?;
-    let socket_ready = ssh_output(
-        node,
-        &shell_join(&["test", "-S", "/var/run/org.macluster.power.sock"]),
-        None,
-    )
-    .map_err(|(_, error)| error)?;
-    let installed_admin_version = ssh_output(
-        node,
-        &shell_join(&["/bin/cat", NFS_ADMIN_VERSION_PATH]),
-        None,
-    )
-    .map_err(|(_, error)| error)?;
-    let helper_metadata = ssh_output(
-        node,
-        &shell_join(&["/usr/bin/stat", "-f", "%u %HT %Lp", HELPER_PATH]),
-        None,
-    )
-    .map_err(|(_, error)| error)?;
-    let admin_socket_ready = ssh_output(
-        node,
-        &shell_join(&["test", "-S", NFS_ADMIN_SOCKET_PATH]),
-        None,
-    )
-    .map_err(|(_, error)| error)?;
+    let plist_digest = sha256_hex(plist.as_bytes()).map_err(|error| error.to_string())?;
+    let helper_path = shell_quote(HELPER_PATH);
+    let plist_path = shell_quote(POWER_LAUNCHD_PATH);
+    let admin_version_path = shell_quote(NFS_ADMIN_VERSION_PATH);
+    let power_socket = shell_quote("/var/run/org.macluster.power.sock");
+    let admin_socket = shell_quote(NFS_ADMIN_SOCKET_PATH);
+    let probe_script = format!(
+        "helper_digest=$(/usr/bin/shasum -a 256 {helper_path} 2>/dev/null | /usr/bin/awk '{{print $1}}')\n\
+plist_digest=$(/usr/bin/shasum -a 256 {plist_path} 2>/dev/null | /usr/bin/awk '{{print $1}}')\n\
+power_socket=0; [ -S {power_socket} ] && power_socket=1\n\
+admin_version=$(/bin/cat {admin_version_path} 2>/dev/null)\n\
+helper_metadata=$(/usr/bin/stat -f '%u %HT %Lp' {helper_path} 2>/dev/null); helper_metadata=$(printf '%s' \"$helper_metadata\" | /usr/bin/tr '\\n' ' ')\n\
+admin_socket=0; [ -S {admin_socket} ] && admin_socket=1\n\
+printf 'HELPER=%s\\nPLIST=%s\\nPOWER_SOCKET=%s\\nADMIN_VERSION=%s\\nHELPER_METADATA=%s\\nADMIN_SOCKET=%s\\n' \"$helper_digest\" \"$plist_digest\" \"$power_socket\" \"$admin_version\" \"$helper_metadata\" \"$admin_socket\"\n"
+    );
+    let probe = ssh_output(node, &probe_script, None).map_err(|(_, error)| error)?;
+    let probe = parse_power_helper_probe(&String::from_utf8_lossy(&probe.stdout));
     let trust_ready = match trust {
         Some(trust) => remote_update_trust_matches(node, trust)?,
         None => true,
     };
-    let installed = String::from_utf8_lossy(&installed_digest.stdout)
-        .split_whitespace()
-        .next()
-        == Some(digest.as_str());
-    let admin_version_matches = nfs_admin_cli_revision_at_least(
-        String::from_utf8_lossy(&installed_admin_version.stdout).trim(),
-        required_admin_revision,
-    );
-    let helper_is_safe = helper_metadata.status.success()
-        && root_admin_cli_metadata_is_safe(&String::from_utf8_lossy(&helper_metadata.stdout));
+    let installed = probe.helper_digest == digest;
+    let admin_version_matches =
+        nfs_admin_cli_revision_at_least(&probe.admin_version, required_admin_revision);
+    let helper_is_safe = root_admin_cli_metadata_is_safe(&probe.helper_metadata);
     let unified_ready = installed
         && admin_version_matches
         && helper_is_safe
-        && installed_plist.status.success()
-        && installed_plist.stdout == plist.as_bytes()
-        && socket_ready.status.success()
-        && admin_socket_ready.status.success();
+        && probe.plist_digest == plist_digest
+        && probe.power_socket == "1"
+        && probe.admin_socket == "1";
     let trust_is_pinned = trust.is_some() && trust_ready;
     if !power_helper_admin_setup_allowed(trust_is_pinned, force, unified_ready) {
         // A node already enrolled for signed helper updates must never fall
@@ -7389,7 +7602,7 @@ fn prepare_power_helper_with_admin_revision(
         }
     }
     let stage_result = (|| -> AppResult<PowerHelperSetup> {
-        scp_to_node(node, &unified_binary, &staged_binary)?;
+        scp_to_node(node, unified_binary, &staged_binary)?;
         scp_to_node(node, &local_plist, &staged_plist)?;
         if let (Some(local), Some(remote)) = (local_trust_key.as_ref(), staged_trust_key.as_ref()) {
             scp_to_node(node, local, remote)?;
@@ -7483,7 +7696,7 @@ pub(crate) fn local_power_sampler_needs_setup() -> Result<bool, String> {
     Ok(!local_power_sampler_files_current()?)
 }
 
-fn local_power_sampler_socket_ready() -> bool {
+pub(crate) fn local_power_sampler_socket_ready() -> bool {
     path_is_unix_socket(Path::new("/var/run/org.macluster.power.sock"))
 }
 
@@ -7562,7 +7775,15 @@ pub(crate) fn ensure_local_power_sampler(
         cluster_id: signing_key.cluster_id().to_owned(),
         public_key: signing_key.public_key_bytes(),
     };
-    ensure_update_capability(login, login_id, uid, architecture, &operation_id, &trust)?;
+    ensure_update_capability(
+        login,
+        login_id,
+        uid,
+        architecture,
+        &operation_id,
+        &trust,
+        HelperBootstrapPolicy::AllowAdmin,
+    )?;
     apply_signed_helper_update(
         login,
         uid,
@@ -7642,94 +7863,136 @@ fn prepare_power_helpers_for_nodes(
     trust: Option<&UpdateTrust>,
 ) -> BTreeMap<String, PowerHelperSetup> {
     let mut setups = BTreeMap::new();
-    for (node_id, node) in &config.nodes {
-        if !config.is_operational_node(node_id) {
-            continue;
+    let jobs = config
+        .nodes
+        .iter()
+        .filter(|(node_id, node)| {
+            config.is_operational_node(node_id)
+                && !excluded_machine_uuid.is_some_and(|expected| {
+                    node.machine_uuid
+                        .as_deref()
+                        .is_some_and(|known| known.eq_ignore_ascii_case(expected))
+                })
+        })
+        .map(|(node_id, node)| (node_id.clone(), node.clone()))
+        .collect::<Vec<_>>();
+    let prepared = run_bounded_node_jobs(jobs, MAX_HELPER_REFRESH_WORKERS, |(node_id, node)| {
+        prepare_power_helper_for_existing_node(
+            config,
+            operation_id,
+            state_dir,
+            trust,
+            node_id,
+            node,
+        )
+    });
+    for (node_id, setup, warnings) in prepared {
+        for warning in warnings {
+            eprintln!("{warning}");
         }
-        if excluded_machine_uuid.is_some_and(|expected| {
-            node.machine_uuid
-                .as_deref()
-                .is_some_and(|known| known.eq_ignore_ascii_case(expected))
-        }) {
-            continue;
-        }
-        let (uid, arch) = if node.transport == Transport::Local {
-            (
-                unsafe { libc::geteuid() },
-                std::env::consts::ARCH.to_owned(),
-            )
-        } else {
-            match read_remote_facts(node) {
-                Ok(facts) => (facts.uid, facts.arch),
-                Err((_, error)) => {
-                    eprintln!("Power sampler setup for {node_id} was skipped: {error}");
-                    continue;
-                }
-            }
-        };
-        if let Some(trust) = trust {
-            let trusted = remote_update_trust_matches(node, trust);
-            let updater = if matches!(&trusted, Ok(true)) {
-                Some(request_nfs_admin_service(
-                    node,
-                    &NfsAdminRequest {
-                        operation: NfsAdminOperation::Ping,
-                    },
-                ))
-            } else {
-                None
-            };
-            let updater_ready = matches!(&updater, Some(Ok(Some(()))));
-            let unified_ready = remote_unified_helper_ready(node, uid).unwrap_or(false);
-            match power_helper_node_action(
-                trusted.as_ref().copied().map_err(|_| ()),
-                updater_ready,
-                unified_ready,
-            ) {
-                PowerHelperNodeAction::UseSignedUpdater => {
-                    // Existing capable nodes receive helper updates through
-                    // their signed socket operation, including protocol
-                    // upgrades that the older service can self-apply.
-                    if let Err(error) = refresh_privileged_helpers_for_node(
-                        config,
-                        node_id,
-                        node,
-                        state_dir,
-                        operation_id,
-                    ) {
-                        eprintln!(
-                            "Privileged helper update for {node_id} was deferred: {error}; no administrator prompt was issued."
-                        );
-                    }
-                    continue;
-                }
-                PowerHelperNodeAction::Defer => {
-                    let detail = match (&trusted, &updater) {
-                        (Err(error), _) => format!("cannot verify updater enrollment: {error}"),
-                        (_, Some(Err(error))) => {
-                            format!("privileged updater is unavailable: {error}")
-                        }
-                        _ => "privileged updater is restarting or unavailable".to_owned(),
-                    };
-                    eprintln!(
-                        "Power sampler setup for {node_id} was deferred ({detail}); updater trust is pinned, so no administrator prompt was issued."
-                    );
-                    continue;
-                }
-                PowerHelperNodeAction::Bootstrap => {}
-            }
-        }
-        match prepare_power_helper_with_trust(node, uid, &arch, operation_id, trust) {
-            Ok(Some(setup)) => {
-                setups.insert(node_id.clone(), setup);
-            }
-            Ok(None) => {}
-            Err(error) => {
-                eprintln!("Power sampler setup for {node_id} was skipped: {error}");
-            }
+        if let Some(setup) = setup {
+            setups.insert(node_id, setup);
         }
     }
     setups
+}
+
+fn prepare_power_helper_for_existing_node(
+    config: &ClusterConfig,
+    operation_id: &str,
+    state_dir: &Path,
+    trust: Option<&UpdateTrust>,
+    node_id: &str,
+    node: &NodeConfig,
+) -> (String, Option<PowerHelperSetup>, Vec<String>) {
+    let (uid, arch) = if node.transport == Transport::Local {
+        (
+            unsafe { libc::geteuid() },
+            std::env::consts::ARCH.to_owned(),
+        )
+    } else {
+        match read_remote_facts(node) {
+            Ok(facts) => (facts.uid, facts.arch),
+            Err((_, error)) => {
+                return (
+                    node_id.to_owned(),
+                    None,
+                    vec![format!(
+                        "Power sampler setup for {node_id} was skipped: {error}"
+                    )],
+                );
+            }
+        }
+    };
+    if let Some(trust) = trust {
+        let trusted = remote_update_trust_matches(node, trust);
+        let updater = if matches!(&trusted, Ok(true)) {
+            Some(request_nfs_admin_service(
+                node,
+                &NfsAdminRequest {
+                    operation: NfsAdminOperation::Ping,
+                },
+            ))
+        } else {
+            None
+        };
+        let updater_ready = matches!(&updater, Some(Ok(Some(()))));
+        let unified_ready = remote_unified_helper_ready(node, uid).unwrap_or(false);
+        match power_helper_node_action(
+            trusted.as_ref().copied().map_err(|_| ()),
+            updater_ready,
+            unified_ready,
+        ) {
+            PowerHelperNodeAction::UseSignedUpdater => {
+                // Existing capable nodes receive helper updates through their
+                // signed socket operation, including protocol upgrades that the
+                // older service can self-apply.
+                let warning = refresh_privileged_helpers_for_node(
+                    config,
+                    node_id,
+                    node,
+                    state_dir,
+                    operation_id,
+                )
+                .err()
+                .map(|error| {
+                    format!(
+                        "Privileged helper update for {node_id} was deferred: {error}; no administrator prompt was issued."
+                    )
+                })
+                .into_iter()
+                .collect();
+                return (node_id.to_owned(), None, warning);
+            }
+            PowerHelperNodeAction::Defer => {
+                let detail = match (&trusted, &updater) {
+                    (Err(error), _) => format!("cannot verify updater enrollment: {error}"),
+                    (_, Some(Err(error))) => {
+                        format!("privileged updater is unavailable: {error}")
+                    }
+                    _ => "privileged updater is restarting or unavailable".to_owned(),
+                };
+                return (
+                    node_id.to_owned(),
+                    None,
+                    vec![format!(
+                        "Power sampler setup for {node_id} was deferred ({detail}); updater trust is pinned, so no administrator prompt was issued."
+                    )],
+                );
+            }
+            PowerHelperNodeAction::Bootstrap => {}
+        }
+    }
+    match prepare_power_helper_with_trust(node, uid, &arch, operation_id, trust) {
+        Ok(setup) => (node_id.to_owned(), setup, Vec::new()),
+        Err(error) => (
+            node_id.to_owned(),
+            None,
+            vec![format!(
+                "Power sampler setup for {node_id} was skipped: {error}"
+            )],
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -7921,6 +8184,15 @@ struct ClientMountRequest {
     needs_mount: bool,
     force_unmount_existing: bool,
     allow_existing_contents: bool,
+    profile: NfsMountProfile,
+}
+
+fn nfs_mount_profile_for_transport(transport: Transport) -> NfsMountProfile {
+    if transport == Transport::Storage {
+        NfsMountProfile::Bulk
+    } else {
+        NfsMountProfile::LowLatency
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -7930,6 +8202,7 @@ struct ClientUnmountRequest {
     share_uuid: String,
     label: String,
     allow_existing_contents: bool,
+    profile: NfsMountProfile,
 }
 
 fn client_mount_admin_request(requests: &[ClientMountRequest]) -> NfsAdminRequest {
@@ -7944,6 +8217,7 @@ fn client_mount_admin_request(requests: &[ClientMountRequest]) -> NfsAdminReques
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned()),
             allow_existing_contents: request.allow_existing_contents,
+            profile: request.profile,
         })
         .collect::<Vec<_>>();
     let operation = if requests.iter().all(|request| {
@@ -7978,6 +8252,7 @@ fn client_unmount_admin_request_with_force(
                     share_uuid: request.share_uuid.clone(),
                     alias: None,
                     allow_existing_contents: false,
+                    profile: NfsMountProfile::LowLatency,
                 })
                 .collect(),
             aliases: aliases
@@ -8126,6 +8401,11 @@ fn client_nfs_cleanup_plan(
             share_uuid: config.share_uuid.clone(),
             label: "primary shared root".into(),
             allow_existing_contents: false,
+            profile: if storage.transport == Transport::Storage {
+                NfsMountProfile::Bulk
+            } else {
+                NfsMountProfile::LowLatency
+            },
         });
     }
     for (share_id, share) in &config.shares {
@@ -8143,6 +8423,11 @@ fn client_nfs_cleanup_plan(
             share_uuid: share.share_uuid.clone(),
             label: format!("NFS share {share_id}"),
             allow_existing_contents: share.allow_existing_contents,
+            profile: if server.transport == Transport::Storage {
+                NfsMountProfile::Bulk
+            } else {
+                NfsMountProfile::LowLatency
+            },
         });
         if server.transport != Transport::Storage && share.source_root != share.mount_root {
             aliases.push((share.source_root.clone(), share.mount_root.clone()));
@@ -8188,6 +8473,7 @@ fn missing_client_nfs_mount_requests(
             needs_mount: true,
             force_unmount_existing: false,
             allow_existing_contents: mount.allow_existing_contents,
+            profile: mount.profile,
         });
     }
     Ok(requests)
@@ -8387,7 +8673,76 @@ fn append_client_mount_status(script: &mut String, awk: &str, request: &ClientUn
 }
 
 fn client_mount_batch_script(requests: &[ClientMountRequest]) -> Option<String> {
+    client_mount_batch_script_with_paths(
+        requests,
+        "/usr/bin/lockf",
+        "/sbin/mount_nfs",
+        "/bin/sleep",
+        NFS_MOUNT_LOCK_PATH,
+    )
+}
+
+fn client_mount_batch_script_with_paths(
+    requests: &[ClientMountRequest],
+    lockf: &str,
+    mount_nfs: &str,
+    sleep: &str,
+    lock_path: &str,
+) -> Option<String> {
     let mut script = String::new();
+    if requests.iter().any(|request| request.needs_mount) {
+        script.push_str(&format!(
+            r#"mount_nfs_with_export_retry() {{
+  mount_source=$1
+  mount_target=$2
+  mount_options=$3
+  mount_attempt=0
+  while :; do
+    if mount_output=$({lockf} -t {NFS_MOUNT_TIMEOUT_SECS} -k -w {lock_path} {mount_nfs} -o "$mount_options" "$mount_source" "$mount_target" 2>&1); then
+      [ -z "$mount_output" ] || printf '%s\n' "$mount_output" >&2
+      return 0
+    else
+      mount_status=$?
+    fi
+    case "$mount_output" in
+      *"Permission denied"*|*"Program not registered"*)
+        mount_attempt=$((mount_attempt + 1))
+        if [ "$mount_attempt" -ge 8 ]; then
+          printf '%s\n' "$mount_output" >&2
+          return "$mount_status"
+        fi
+        if [ "$mount_attempt" -eq 1 ]; then
+          echo 'Waiting for the new NFS export to become available.' >&2
+        fi
+        mount_delay=$((mount_attempt / 2))
+        [ "$mount_delay" -ge 1 ] || mount_delay=1
+        {sleep} "$mount_delay"
+        ;;
+      *"server not responding"*)
+        mount_attempt=$((mount_attempt + 1))
+        if [ "$mount_attempt" -ge 3 ]; then
+          printf '%s\n' "$mount_output" >&2
+          return "$mount_status"
+        fi
+        if [ "$mount_attempt" -eq 1 ]; then
+          echo 'Waiting for the NFS server to respond.' >&2
+        fi
+        {sleep} "$mount_attempt"
+        ;;
+      *)
+        printf '%s\n' "$mount_output" >&2
+        return "$mount_status"
+        ;;
+    esac
+  done
+}}
+"#,
+            lockf = shell_quote(lockf),
+            lock_path = shell_quote(lock_path),
+            mount_nfs = shell_quote(mount_nfs),
+            sleep = shell_quote(sleep),
+        ));
+    }
     for request in requests {
         let mount_root = shell_quote(&request.mount_root.to_string_lossy());
         if request.force_unmount_existing {
@@ -8423,8 +8778,9 @@ fn client_mount_batch_script(requests: &[ClientMountRequest]) -> Option<String> 
             // per executable, so `/bin/ls` may be denied even when the
             // authorized macluster helper can inspect the directory.
             script.push_str(&format!(
-                "/usr/bin/lockf -t {NFS_MOUNT_TIMEOUT_SECS} -k -w {NFS_MOUNT_LOCK_PATH} /sbin/mount_nfs -o {NFS_MOUNT_OPTIONS} {} {mount_root}\n",
+                "mount_nfs_with_export_retry {} {mount_root} {}\n",
                 shell_quote(&request.source),
+                shell_quote(nfs_mount_options(request.profile)),
             ));
         }
         if let Some(alias) = request
@@ -8446,11 +8802,18 @@ fn persistent_mount_batch_script(
 }
 
 fn persistent_mount_batch_script_with_binary(
-    _binary: &str,
+    binary: &str,
     execution_uid: Option<u32>,
     requests: &[ClientMountRequest],
 ) -> Option<String> {
     let mut script = String::from("set -e\n");
+    for request in requests.iter().filter(|request| request.needs_mount) {
+        script.push_str(&format!(
+            "{} internal nfs-recovery ensure-route {}\n",
+            shell_quote(binary),
+            shell_quote(&request.source),
+        ));
+    }
     script.push_str(&mount_batch_rollback_script(requests));
     script.push_str(&client_mount_batch_script(requests).unwrap_or_default());
     for request in requests {
@@ -8461,6 +8824,7 @@ fn persistent_mount_batch_script_with_binary(
                 &request.share_uuid,
                 execution_uid,
                 request.allow_existing_contents,
+                request.profile,
             )
         } else {
             crate::nfs_recovery::refresh_script(
@@ -8469,6 +8833,7 @@ fn persistent_mount_batch_script_with_binary(
                 &request.share_uuid,
                 execution_uid,
                 request.allow_existing_contents,
+                request.profile,
             )
         };
         script.push_str(&recovery_script);
@@ -8788,6 +9153,7 @@ fn apply_privileged_nfs_refresh_mounts(mounts: &[NfsMount], peer_uid: u32) -> Re
             needs_mount: false,
             force_unmount_existing: false,
             allow_existing_contents: mount.allow_existing_contents,
+            profile: mount.profile,
         });
     }
     let Some(script) =
@@ -8854,6 +9220,7 @@ fn apply_privileged_nfs_mounts(mounts: &[NfsMount], peer_uid: u32) -> Result<(),
             needs_mount,
             allow_existing_contents: mount.allow_existing_contents,
             force_unmount_existing: duplicate_exact,
+            profile: mount.profile,
         });
     }
     let Some(script) =
@@ -8910,6 +9277,7 @@ fn apply_privileged_nfs_unmounts(
             share_uuid: mount.share_uuid.clone(),
             label: format!("managed NFS path {}", mount.target),
             allow_existing_contents: false,
+            profile: mount.profile,
         });
     }
     let aliases = aliases
@@ -9117,6 +9485,7 @@ fn nfs_recovery_refresh_requests(
             needs_mount: false,
             force_unmount_existing: false,
             allow_existing_contents: mount.allow_existing_contents,
+            profile: mount.profile,
         })
         .collect()
 }
@@ -9220,6 +9589,7 @@ fn client_nfs_recovery_refresh_script(
                 &mount.share_uuid,
                 execution_uid,
                 mount.allow_existing_contents,
+                mount.profile,
             ));
         }
     }
@@ -9309,9 +9679,14 @@ fn refresh_agent_helpers_with_signed_updater(
             signing_key: &signing_key,
             trust: &trust,
         };
-        if let Err(error) =
-            refresh_one_privileged_helper_bundle(&update, HelperRestartRequirement::CommitOnly)
-        {
+        if let Err(error) = refresh_one_privileged_helper_bundle(
+            &update,
+            HelperRestartRequirement::CommitOnly,
+            HelperBootstrapPolicy::Defer,
+        ) {
+            if let Some(reason) = error.strip_prefix("privileged helper update deferred: ") {
+                return HelperRefreshResult::Deferred(reason.to_owned());
+            }
             if !interactive_terminal && admin_authorization_required(&error) {
                 return HelperRefreshResult::AuthorizationRequired;
             }
@@ -9428,7 +9803,11 @@ fn refresh_privileged_helpers_for_node_services(
         signing_key: &signing_key,
         trust: &trust,
     };
-    refresh_one_privileged_helper_bundle(&update, HelperRestartRequirement::AwaitReady)?;
+    refresh_one_privileged_helper_bundle(
+        &update,
+        HelperRestartRequirement::AwaitReady,
+        HelperBootstrapPolicy::AllowAdmin,
+    )?;
     if check_nfs && privileged_service_needs_refresh(current_nfs_admin_ping(node)?.as_ref()) {
         return Err("privileged NFS service is still stale after its signed refresh".into());
     }
@@ -9452,6 +9831,7 @@ struct PrivilegedHelperUpdate<'a> {
 fn refresh_one_privileged_helper_bundle(
     update: &PrivilegedHelperUpdate<'_>,
     restart_requirement: HelperRestartRequirement,
+    bootstrap_policy: HelperBootstrapPolicy,
 ) -> Result<(), String> {
     ensure_update_capability(
         update.node,
@@ -9460,6 +9840,7 @@ fn refresh_one_privileged_helper_bundle(
         update.arch,
         update.operation_id,
         update.trust,
+        bootstrap_policy,
     )?;
     let applied = apply_signed_helper_update(
         update.node,
@@ -9520,6 +9901,7 @@ fn ensure_update_capability(
     arch: &str,
     operation_id: &str,
     trust: &UpdateTrust,
+    bootstrap_policy: HelperBootstrapPolicy,
 ) -> Result<(), String> {
     let trusted = remote_update_trust_matches(node, trust)?;
     let ping = request_nfs_admin_service(
@@ -9529,7 +9911,8 @@ fn ensure_update_capability(
         },
     )?;
     let unified_ready = remote_unified_helper_ready(node, uid)?;
-    match update_capability_action(trusted, ping.is_some(), unified_ready) {
+    let action = update_capability_action(trusted, ping.is_some(), unified_ready);
+    match action {
         UpdateCapabilityAction::Ready => return Ok(()),
         UpdateCapabilityAction::WaitForRestart => {
             wait_for_current_nfs_admin_service(node).map_err(|error| {
@@ -9539,7 +9922,13 @@ fn ensure_update_capability(
             })?;
             return Ok(());
         }
-        UpdateCapabilityAction::Bootstrap => {}
+        UpdateCapabilityAction::Bootstrap => {
+            if bootstrap_policy == HelperBootstrapPolicy::Defer {
+                let reason = automatic_helper_refresh_defer_reason(action)
+                    .expect("bootstrap action has a defer reason");
+                return Err(format!("privileged helper update deferred: {reason}"));
+            }
+        }
     }
     let Some(setup) =
         prepare_power_helper_force_with_trust(node, uid, arch, operation_id, Some(trust), true)?
@@ -9576,6 +9965,18 @@ enum UpdateCapabilityAction {
     Ready,
     WaitForRestart,
     Bootstrap,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HelperBootstrapPolicy {
+    AllowAdmin,
+    Defer,
+}
+
+fn automatic_helper_refresh_defer_reason(action: UpdateCapabilityAction) -> Option<&'static str> {
+    (action == UpdateCapabilityAction::Bootstrap).then_some(
+        "privileged helper setup requires administrator authorization; automatic helper update deferred",
+    )
 }
 
 fn update_capability_action(
@@ -9630,7 +10031,14 @@ fn stage_signed_helper_update(
     let mut sources = BTreeMap::<String, PathBuf>::new();
 
     let local_cli = select_local_binary(arch).map_err(|(_, error)| error)?;
-    let local_cli_digest = local_sha256(&local_cli).map_err(|(_, error)| error)?;
+    // The helper is replaced inside a launchd job whose code requirement is
+    // cached by macOS. A linker-signed cargo binary has a CDHash-only
+    // requirement, so every rebuild makes launchd refuse to start the new
+    // helper after the old process exits. Stage a stable-signed copy for the
+    // signed updater just as the administrator bootstrap path already does.
+    let signed_cli = stable_signed_helper_binary(&local_cli)?;
+    let helper_source = signed_cli.path.as_path();
+    let local_cli_digest = local_sha256(helper_source).map_err(|(_, error)| error)?;
     let power_digest = local_cli_digest.clone();
     let installed = remote_helper_artifact_probe(node)?;
     if installed.helper_sha256.as_deref() != Some(power_digest.as_str()) {
@@ -9641,7 +10049,7 @@ fn stage_signed_helper_update(
             sha256: power_digest.clone(),
             stage_name: stage_name.clone(),
         });
-        sources.insert(stage_name, local_cli.clone());
+        sources.insert(stage_name, helper_source.to_path_buf());
     }
 
     if !nfs_admin_cli_revision_at_least(
@@ -9656,7 +10064,7 @@ fn stage_signed_helper_update(
             sha256: local_cli_digest.clone(),
             stage_name: stage_name.clone(),
         });
-        sources.insert(stage_name, local_cli.clone());
+        sources.insert(stage_name, helper_source.to_path_buf());
     }
 
     if artifacts.is_empty() {
@@ -9942,7 +10350,7 @@ fn power_launch_daemon_plist(execution_uid: u32) -> String {
 
 fn remote_unified_helper_ready(node: &NodeConfig, execution_uid: u32) -> Result<bool, String> {
     let script = format!(
-        "set -u\nprintf '%s\\n' 'MACLUSTER_UNIFIED_HELPER_V1'\nif [ -L {helper} ] || [ ! -f {helper} ] || [ -L {plist} ] || [ ! -f {plist} ]; then\n  printf 'unsafe\\n'\n  exit 0\nfi\nprintf 'helper_metadata='\n/usr/bin/stat -f '%u %HT %Lp' {helper}\nprintf 'plist_sha256='\n/usr/bin/shasum -a 256 {plist} | /usr/bin/awk '{{print $1}}'\nprintf 'service_ok='\nif /bin/launchctl print {label} >/dev/null 2>&1; then printf '0\\n'; else printf '1\\n'; fi\n",
+        "set -u\nprintf '%s\\n' 'MACLUSTER_UNIFIED_HELPER_V1'\nif [ -L {helper} ] || [ ! -f {helper} ] || [ -L {plist} ] || [ ! -f {plist} ]; then\n  printf 'unsafe\\n'\n  exit 0\nfi\nprintf 'helper_metadata='\n/usr/bin/stat -f '%u %HT %Lp' {helper}\nprintf 'plist_sha256='\n/usr/bin/shasum -a 256 {plist} | /usr/bin/awk '{{print $1}}'\nprintf 'service_ok='\nservice_info=$(/bin/launchctl print {label} 2>/dev/null) || service_info=\nif /usr/bin/printf '%s\\n' \"$service_info\" | /usr/bin/grep -Eq '(^|[[:space:]])pid = [0-9]+|state = running'; then printf '0\\n'; else printf '1\\n'; fi\n",
         helper = shell_quote(HELPER_PATH),
         plist = shell_quote(POWER_LAUNCHD_PATH),
         label = shell_quote(&format!("system/{POWER_LAUNCHD_LABEL}")),
@@ -9998,13 +10406,11 @@ fn ensure_remote_binary(
     let destination = &node.remote_binary;
     let expected_digest = local_sha256(local_binary)?;
     let replaceable_managed_path = is_expected_managed_agent_path(destination, &expected_digest);
-    let test = ssh_output(node, &shell_join(&["test", "-x", destination]), None)?;
-    if test.status.success() {
-        let installed = ssh_output(node, &shell_join(&[destination, "--version"]), None)?;
-        let installed_version = String::from_utf8_lossy(&installed.stdout);
-        let expected = format!("macluster {}", env!("CARGO_PKG_VERSION"));
-        if installed.status.success()
-            && !installed_version.trim().starts_with(&expected)
+    let probe = inspect_remote_binary(node, destination)?;
+    if probe.kind == "file" {
+        let expected_version = format!("macluster {}", env!("CARGO_PKG_VERSION"));
+        if probe.executable
+            && !probe.version.starts_with(&expected_version)
             && !replaceable_managed_path
         {
             return Err((
@@ -10014,42 +10420,18 @@ fn ensure_remote_binary(
                 ),
             ));
         }
-        let remote_digest_output = ssh_output(
-            node,
-            &shell_join(&["/usr/bin/shasum", "-a", "256", destination]),
-            None,
-        )?;
-        let remote_digest = String::from_utf8_lossy(&remote_digest_output.stdout)
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_owned();
-        if installed.status.success()
-            && remote_digest_output.status.success()
-            && remote_digest == expected_digest
-        {
+        if probe.executable && probe.digest == expected_digest {
             return Ok(());
         }
         if !replaceable_managed_path {
             return Err((1, "existing remote binary has the same version label but a different digest; refusing to overwrite it".into()));
         }
-    }
-    let existing = ssh_output(node, &shell_join(&["test", "-e", destination]), None)?;
-    if existing.status.success() {
-        let regular = ssh_output(node, &shell_join(&["test", "-f", destination]), None)?;
-        let not_symlink = ssh_output(node, &shell_join(&["test", "!", "-L", destination]), None)?;
-        if !replaceable_managed_path || !regular.status.success() || !not_symlink.status.success() {
-            return Err((
-                1,
-                format!(
-                    "remote path {destination} already exists but is not a trusted managed Agent file; refusing to overwrite it"
-                ),
-            ));
-        }
-    } else if existing.status.code() != Some(1) {
+    } else if probe.kind != "absent" {
         return Err((
             1,
-            command_error("could not inspect the remote binary destination", &existing),
+            format!(
+                "remote path {destination} already exists but is not a trusted managed Agent file; refusing to overwrite it"
+            ),
         ));
     }
 
@@ -10063,69 +10445,75 @@ fn ensure_remote_binary(
     )?;
     let temp = format!("{destination}.macluster-{operation_id}.tmp");
     scp_to_node(node, local_binary, &temp)?;
-    remote_run(node, &shell_join(&["/bin/chmod", "755", &temp]), None)?;
-    let temp_digest_output = ssh_output(
-        node,
-        &shell_join(&["/usr/bin/shasum", "-a", "256", &temp]),
-        None,
-    )?;
-    if !temp_digest_output.status.success()
-        || String::from_utf8_lossy(&temp_digest_output.stdout)
-            .split_whitespace()
-            .next()
-            != Some(expected_digest.as_str())
-    {
-        let _ = ssh_output(node, &shell_join(&["/bin/rm", "-f", &temp]), None);
-        return Err((
-            1,
-            "uploaded temporary binary digest did not match; install was not changed".into(),
-        ));
+    let expected_version = format!("macluster {}", env!("CARGO_PKG_VERSION"));
+    let install = format!(
+        "set -eu\ntemp={temp}\ndestination={destination}\nexpected_digest={expected_digest}\nexpected_version={expected_version}\n/bin/chmod 755 \"$temp\"\nactual_digest=$(/usr/bin/shasum -a 256 \"$temp\" | /usr/bin/awk '{{print $1}}')\n[ \"$actual_digest\" = \"$expected_digest\" ] || {{ /bin/rm -f \"$temp\"; echo 'uploaded temporary binary digest did not match' >&2; exit 20; }}\nactual_version=$(\"$temp\" --version 2>/dev/null | /usr/bin/head -n 1 || true)\ncase \"$actual_version\" in\n  \"$expected_version\"*) ;;\n  *) /bin/rm -f \"$temp\"; echo 'uploaded temporary binary failed its version check' >&2; exit 21 ;;\nesac\n/bin/mv -f \"$temp\" \"$destination\"\nactual_version=$(\"$destination\" --version 2>/dev/null | /usr/bin/head -n 1 || true)\ncase \"$actual_version\" in\n  \"$expected_version\"*) ;;\n  *) echo 'installed binary did not report the expected version' >&2; exit 22 ;;\nesac\nactual_digest=$(/usr/bin/shasum -a 256 \"$destination\" | /usr/bin/awk '{{print $1}}')\n[ \"$actual_digest\" = \"$expected_digest\" ] || {{ echo 'installed binary digest did not match' >&2; exit 23; }}\n",
+        temp = shell_quote(&temp),
+        destination = shell_quote(destination),
+        expected_digest = shell_quote(&expected_digest),
+        expected_version = shell_quote(&expected_version),
+    );
+    let output = ssh_output(node, &install, None)?;
+    if output.status.success() {
+        return Ok(());
     }
-    let temp_version = ssh_output(node, &shell_join(&[&temp, "--version"]), None)?;
-    if !temp_version.status.success()
-        || !String::from_utf8_lossy(&temp_version.stdout)
-            .trim()
-            .starts_with(&format!("macluster {}", env!("CARGO_PKG_VERSION")))
-    {
-        let _ = ssh_output(node, &shell_join(&["/bin/rm", "-f", &temp]), None);
-        return Err((
-            1,
-            "uploaded temporary binary failed its version check; install was not changed".into(),
-        ));
-    }
-    remote_run(
-        node,
-        &shell_join(&["/bin/mv", "-f", &temp, destination]),
-        None,
-    )?;
-    let installed = ssh_output(node, &shell_join(&[destination, "--version"]), None)?;
-    let installed_version = String::from_utf8_lossy(&installed.stdout);
-    if !installed.status.success()
-        || !installed_version
-            .trim()
-            .starts_with(&format!("macluster {}", env!("CARGO_PKG_VERSION")))
-    {
-        return Err((
-            1,
+    let detail = command_error("remote binary installation failed", &output);
+    Err((
+        1,
+        if output.status.code() == Some(22) {
             format!(
                 "remote binary did not report the expected version (remote macOS {remote_macos_version})"
-            ),
+            )
+        } else {
+            detail
+        },
+    ))
+}
+
+#[derive(Debug, Default)]
+struct RemoteBinaryProbe {
+    kind: String,
+    executable: bool,
+    version: String,
+    digest: String,
+}
+
+fn inspect_remote_binary(node: &NodeConfig, destination: &str) -> AppResult<RemoteBinaryProbe> {
+    let destination = shell_quote(destination);
+    let script = format!(
+        "set -u\npath={destination}\nif [ -L \"$path\" ]; then printf 'KIND=symlink\\n'; exit 0; fi\nif [ ! -e \"$path\" ]; then printf 'KIND=absent\\n'; exit 0; fi\nif [ ! -f \"$path\" ]; then printf 'KIND=other\\n'; exit 0; fi\nprintf 'KIND=file\\n'\nif [ -x \"$path\" ]; then printf 'EXECUTABLE=1\\n'; printf 'VERSION='; \"$path\" --version 2>/dev/null | /usr/bin/head -n 1 || true; else printf 'EXECUTABLE=0\\nVERSION=\\n'; fi\nprintf 'DIGEST='; /usr/bin/shasum -a 256 \"$path\" 2>/dev/null | /usr/bin/awk '{{print $1}}'\n"
+    );
+    let output = ssh_output(node, &script, None)?;
+    if !output.status.success() {
+        return Err((
+            1,
+            command_error("could not inspect the remote binary destination", &output),
         ));
     }
-    let remote_digest_output = ssh_output(
-        node,
-        &shell_join(&["/usr/bin/shasum", "-a", "256", destination]),
-        None,
-    )?;
-    if !remote_digest_output.status.success()
-        || String::from_utf8_lossy(&remote_digest_output.stdout)
-            .split_whitespace()
-            .next()
-            != Some(expected_digest.as_str())
-    {
-        return Err((1, "uploaded remote binary digest did not match".into()));
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut fields = BTreeMap::new();
+    for line in text.lines() {
+        if let Some((key, value)) = line.split_once('=') {
+            fields.insert(key, value.trim());
+        }
     }
-    Ok(())
+    let kind = fields.get("KIND").copied().unwrap_or_default();
+    if !matches!(kind, "absent" | "file" | "symlink" | "other") {
+        return Err((
+            1,
+            "remote binary inspection returned an invalid state".into(),
+        ));
+    }
+    Ok(RemoteBinaryProbe {
+        kind: kind.to_owned(),
+        executable: fields.get("EXECUTABLE").copied() == Some("1"),
+        version: fields
+            .get("VERSION")
+            .copied()
+            .unwrap_or_default()
+            .to_owned(),
+        digest: fields.get("DIGEST").copied().unwrap_or_default().to_owned(),
+    })
 }
 
 fn ensure_remote_config(
@@ -10340,7 +10728,15 @@ pub(crate) fn sync_remote_configs(
     operation_id: &str,
     skip_node: Option<&str>,
 ) -> Result<(), String> {
-    sync_remote_configs_inner(config, source, state_dir, operation_id, skip_node, None)
+    sync_remote_configs_inner(
+        config,
+        source,
+        state_dir,
+        operation_id,
+        skip_node,
+        None,
+        false,
+    )
 }
 
 fn sync_remote_configs_online_nodes(
@@ -10349,14 +10745,7 @@ fn sync_remote_configs_online_nodes(
     state_dir: &Path,
     operation_id: &str,
 ) -> Result<(), String> {
-    let unavailable = share_removal_unavailable_nodes(config);
-    let online = config
-        .nodes
-        .keys()
-        .filter(|node_id| !unavailable.contains(*node_id))
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    sync_remote_configs_on_nodes(config, source, state_dir, operation_id, &online)
+    sync_remote_configs_inner(config, source, state_dir, operation_id, None, None, true)
 }
 
 fn sync_remote_configs_on_nodes(
@@ -10366,7 +10755,15 @@ fn sync_remote_configs_on_nodes(
     operation_id: &str,
     nodes: &BTreeSet<String>,
 ) -> Result<(), String> {
-    sync_remote_configs_inner(config, source, state_dir, operation_id, None, Some(nodes))
+    sync_remote_configs_inner(
+        config,
+        source,
+        state_dir,
+        operation_id,
+        None,
+        Some(nodes),
+        false,
+    )
 }
 
 fn sync_remote_configs_inner(
@@ -10376,41 +10773,56 @@ fn sync_remote_configs_inner(
     operation_id: &str,
     skip_node: Option<&str>,
     include_nodes: Option<&BTreeSet<String>>,
+    tolerate_unreachable: bool,
 ) -> Result<(), String> {
     let candidate = compatible_agent_config(source).map_err(|(_, error)| error)?;
+    let jobs = config
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, (node_id, node))| {
+            skip_node != Some(node_id.as_str())
+                && include_nodes.is_none_or(|nodes| nodes.contains(*node_id))
+                && node.transport == Transport::Ssh
+        })
+        .map(|(index, (node_id, node))| (index, node_id.clone(), node.clone()))
+        .collect::<Vec<_>>();
+    let mut results = run_bounded_node_jobs(
+        jobs,
+        MAX_HELPER_REFRESH_WORKERS,
+        |(index, node_id, node)| {
+            let result = (|| -> AppResult<()> {
+                let destination = match node.remote_config.clone() {
+                    Some(destination) => destination,
+                    None => {
+                        let facts = read_remote_facts(&node).map_err(|(_, error)| {
+                            (1, format!("cannot inspect {node_id}: {error}"))
+                        })?;
+                        let home = checked_remote_path(&facts.home)?;
+                        format!("{home}/.config/macluster/config.toml")
+                    }
+                };
+                sync_one_remote_config(
+                    &node,
+                    &destination,
+                    &candidate,
+                    config,
+                    operation_id,
+                    state_dir,
+                    None,
+                    None,
+                )
+            })();
+            (*index, node_id.clone(), result)
+        },
+    );
+    results.sort_by_key(|(index, _, _)| *index);
     let mut failures = Vec::new();
-    for (node_id, node) in &config.nodes {
-        if skip_node == Some(node_id.as_str())
-            || include_nodes.is_some_and(|nodes| !nodes.contains(node_id))
-        {
-            continue;
-        }
-        if node.transport == Transport::Storage {
-            continue;
-        }
-        if node.transport == Transport::Local {
-            continue;
-        }
-        let result = (|| -> AppResult<()> {
-            let facts = read_remote_facts(node)
-                .map_err(|(_, error)| (1, format!("cannot inspect {node_id}: {error}")))?;
-            let home = checked_remote_path(&facts.home)?;
-            let destination = node
-                .remote_config
-                .clone()
-                .unwrap_or_else(|| format!("{home}/.config/macluster/config.toml"));
-            sync_one_remote_config(
-                node,
-                &destination,
-                &candidate,
-                config,
-                operation_id,
-                state_dir,
-                None,
-                None,
-            )
-        })();
+    for (_, node_id, result) in results {
         if let Err((_, error)) = result {
+            if tolerate_unreachable && node_removal_status_unavailable(&error) {
+                continue;
+            }
             failures.push(format!("{node_id}: {error}"));
         }
     }
@@ -10446,6 +10858,91 @@ fn compatible_agent_config(source: &str) -> AppResult<String> {
     Ok(candidate)
 }
 
+#[derive(Debug, Default)]
+struct RemoteConfigSnapshot {
+    current: Option<Vec<u8>>,
+    backup: Option<Vec<u8>>,
+}
+
+fn read_remote_config_snapshot(
+    node: &NodeConfig,
+    destination: &str,
+    backup: &str,
+) -> AppResult<RemoteConfigSnapshot> {
+    let current = shell_quote(destination);
+    let backup_path = shell_quote(backup);
+    let script = format!(
+        "set -u\ncurrent={current}\nbackup={backup_path}\nif [ -L \"$current\" ]; then printf 'CURRENT_STATE=symlink\\n'; elif [ -f \"$current\" ]; then printf 'CURRENT_STATE=file\\nCURRENT_BYTES='; /usr/bin/wc -c < \"$current\" | /usr/bin/tr -d '[:space:]'; printf '\\n'; /bin/cat \"$current\"; elif [ -e \"$current\" ]; then printf 'CURRENT_STATE=other\\n'; else printf 'CURRENT_STATE=absent\\n'; fi\nif [ -L \"$backup\" ]; then printf 'BACKUP_STATE=symlink\\n'; elif [ -f \"$backup\" ]; then printf 'BACKUP_STATE=file\\nBACKUP_BYTES='; /usr/bin/wc -c < \"$backup\" | /usr/bin/tr -d '[:space:]'; printf '\\n'; /bin/cat \"$backup\"; elif [ -e \"$backup\" ]; then printf 'BACKUP_STATE=other\\n'; else printf 'BACKUP_STATE=absent\\n'; fi\n"
+    );
+    let output = ssh_output(node, &script, None)?;
+    if !output.status.success() {
+        return Err((
+            1,
+            command_error("cannot inspect the remote config snapshot", &output),
+        ));
+    }
+    parse_remote_config_snapshot(&output.stdout)
+}
+
+fn parse_remote_config_snapshot(bytes: &[u8]) -> AppResult<RemoteConfigSnapshot> {
+    let (current, offset) =
+        parse_remote_config_snapshot_entry(bytes, 0, "CURRENT_STATE=", "CURRENT_BYTES=")?;
+    let (backup, offset) =
+        parse_remote_config_snapshot_entry(bytes, offset, "BACKUP_STATE=", "BACKUP_BYTES=")?;
+    if offset != bytes.len() {
+        return Err((1, "remote config snapshot contained trailing data".into()));
+    }
+    Ok(RemoteConfigSnapshot { current, backup })
+}
+
+fn parse_remote_config_snapshot_entry(
+    bytes: &[u8],
+    offset: usize,
+    state_prefix: &str,
+    size_prefix: &str,
+) -> AppResult<(Option<Vec<u8>>, usize)> {
+    let line_end = bytes
+        .get(offset..)
+        .and_then(|remaining| remaining.iter().position(|byte| *byte == b'\n'))
+        .map(|position| offset + position)
+        .ok_or_else(|| (1, "remote config snapshot was truncated".into()))?;
+    let state = std::str::from_utf8(&bytes[offset..line_end])
+        .map_err(|_| (1, "remote config snapshot state was not UTF-8".into()))?
+        .strip_prefix(state_prefix)
+        .ok_or_else(|| (1, "remote config snapshot state marker was invalid".into()))?;
+    let mut offset = line_end + 1;
+    match state {
+        "absent" => Ok((None, offset)),
+        "symlink" => Err((1, "remote config is a symlink; preserving it".into())),
+        "other" => Err((
+            1,
+            "remote config is not a regular file; preserving it".into(),
+        )),
+        "file" => {
+            let size_end = bytes
+                .get(offset..)
+                .and_then(|remaining| remaining.iter().position(|byte| *byte == b'\n'))
+                .map(|position| offset + position)
+                .ok_or_else(|| (1, "remote config snapshot size was truncated".into()))?;
+            let size = std::str::from_utf8(&bytes[offset..size_end])
+                .map_err(|_| (1, "remote config snapshot size was not UTF-8".into()))?
+                .strip_prefix(size_prefix)
+                .ok_or_else(|| (1, "remote config snapshot size marker was invalid".into()))?
+                .parse::<usize>()
+                .map_err(|_| (1, "remote config snapshot size was not numeric".into()))?;
+            offset = size_end + 1;
+            let content_end = offset
+                .checked_add(size)
+                .ok_or_else(|| (1, "remote config snapshot size overflowed".into()))?;
+            if content_end > bytes.len() {
+                return Err((1, "remote config snapshot content was truncated".into()));
+            }
+            Ok((Some(bytes[offset..content_end].to_vec()), content_end))
+        }
+        _ => Err((1, "remote config snapshot state was invalid".into())),
+    }
+}
+
 fn sync_one_remote_config(
     node: &NodeConfig,
     destination: &str,
@@ -10462,34 +10959,36 @@ fn sync_one_remote_config(
             format!("remote config path '{destination}' is not safe for atomic sync"),
         ));
     }
-    let exists = ssh_output(node, &shell_join(&["test", "-f", destination]), None)?;
-    if enrollment_baseline.is_some_and(|digest| (digest == "absent") == exists.status.success()) {
+    let backup = format!("{destination}.macluster-{operation_id}.bak");
+    let snapshot = if enrollment_baseline == Some("absent") {
+        // The atomic enrollment commit rechecks this baseline. Avoid a second
+        // remote read on the common first-enrollment path.
+        RemoteConfigSnapshot::default()
+    } else {
+        read_remote_config_snapshot(node, destination, &backup)?
+    };
+    let current = snapshot.current;
+    if enrollment_baseline.is_some_and(|digest| (digest == "absent") == current.is_some()) {
         return Err((
             1,
             "remote config changed while checking enrollment; rerun mnode -a".into(),
         ));
     }
-    if exists.status.success() {
-        let current = ssh_output(node, &shell_join(&["/bin/cat", destination]), None)?;
-        if !current.status.success() {
-            return Err((
-                1,
-                command_error("cannot read existing remote config", &current),
-            ));
-        }
+    let mut backup_present = false;
+    if let Some(current) = current.as_deref() {
         if let Some(expected) = enrollment_baseline
-            && sha256_hex(&current.stdout).map_err(|error| (1, error.to_string()))? != expected
+            && sha256_hex(current).map_err(|error| (1, error.to_string()))? != expected
         {
             return Err((
                 1,
                 "remote config changed while checking enrollment; rerun mnode -a".into(),
             ));
         }
-        if current.stdout == candidate.as_bytes() {
+        if current == candidate.as_bytes() {
             return Ok(());
         }
         let existing =
-            ClusterConfig::parse(&String::from_utf8_lossy(&current.stdout)).map_err(|error| {
+            ClusterConfig::parse(&String::from_utf8_lossy(current)).map_err(|error| {
                 (
                     1,
                     format!(
@@ -10505,17 +11004,9 @@ fn sync_one_remote_config(
                 ),
             ));
         }
-        let backup = format!("{destination}.macluster-{operation_id}.bak");
-        let backup_exists = ssh_output(node, &shell_join(&["test", "-f", &backup]), None)?;
-        if backup_exists.status.success() {
-            let original = ssh_output(node, &shell_join(&["/bin/cat", &backup]), None)?;
-            if !original.status.success() {
-                return Err((
-                    1,
-                    command_error("cannot read previous remote config backup", &original),
-                ));
-            }
-            if original.stdout != current.stdout {
+        backup_present = snapshot.backup.is_some();
+        if let Some(original) = snapshot.backup.as_deref() {
+            if original != current {
                 return Err((
                     1,
                     format!(
@@ -10528,22 +11019,42 @@ fn sync_one_remote_config(
     let parent = Path::new(destination)
         .parent()
         .ok_or_else(|| (1, "remote config path has no parent".into()))?;
-    remote_run(
-        node,
-        &shell_join(&["/bin/mkdir", "-p", &parent.to_string_lossy()]),
-        None,
-    )?;
-    if exists.status.success() {
-        let backup = format!("{destination}.macluster-{operation_id}.bak");
-        let backup_exists = ssh_output(node, &shell_join(&["test", "-f", &backup]), None)?;
-        if !backup_exists.status.success() {
-            remote_run(
-                node,
-                &shell_join(&["/bin/cp", "-p", destination, &backup]),
-                None,
-            )?;
-        }
+    let quoted_destination = shell_quote(destination);
+    let mut state_check = if let Some(current) = current.as_deref() {
+        let expected_digest = sha256_hex(current).map_err(|error| (1, error.to_string()))?;
+        format!(
+            "[ ! -L {destination} ] && [ -f {destination} ] || {{ echo 'remote config changed before backup' >&2; exit 20; }}\nactual=$(/usr/bin/shasum -a 256 {destination} | /usr/bin/awk '{{print $1}}')\n[ \"$actual\" = {digest} ] || {{ echo 'remote config changed before backup' >&2; exit 20; }}",
+            destination = quoted_destination,
+            digest = shell_quote(&expected_digest),
+        )
+    } else {
+        format!(
+            "[ ! -e {destination} ] && [ ! -L {destination} ] || {{ echo 'remote config appeared before installation' >&2; exit 20; }}",
+            destination = quoted_destination,
+        )
+    };
+    if let Some(backup_contents) = snapshot.backup.as_deref() {
+        let expected_backup_digest =
+            sha256_hex(backup_contents).map_err(|error| (1, error.to_string()))?;
+        let quoted_backup = shell_quote(&backup);
+        state_check.push_str(&format!(
+            "\n[ ! -L {backup} ] && [ -f {backup} ] || {{ echo 'remote config backup changed' >&2; exit 20; }}\nactual=$(/usr/bin/shasum -a 256 {backup} | /usr/bin/awk '{{print $1}}')\n[ \"$actual\" = {digest} ] || {{ echo 'remote config backup changed' >&2; exit 20; }}",
+            backup = quoted_backup,
+            digest = shell_quote(&expected_backup_digest),
+        ));
     }
+    let mut prepare = format!(
+        "set -eu\n{state_check}\n{}",
+        shell_join(&["/bin/mkdir", "-p", &parent.to_string_lossy()])
+    );
+    if current.is_some() && !backup_present {
+        prepare.push_str(&format!(
+            "\n[ ! -e {backup} ] && [ ! -L {backup} ] || {{ echo 'remote config backup appeared during sync' >&2; exit 20; }}\n",
+            backup = shell_quote(&backup),
+        ));
+        prepare.push_str(&shell_join(&["/bin/cp", "-p", destination, &backup]));
+    }
+    remote_run(node, &prepare, None)?;
     let local_temp = state_dir.join(format!(".node-config-{}.toml", Id128::random()));
     let write_result = (|| -> io::Result<()> {
         let mut file = OpenOptions::new()
@@ -10561,17 +11072,18 @@ fn sync_one_remote_config(
     let remote_temp = format!("{destination}.macluster-{operation_id}.tmp");
     let result = (|| {
         scp_to_node(node, &local_temp, &remote_temp)?;
-        if let Some(baseline) = enrollment_baseline {
+        let installed = if let Some(baseline) = enrollment_baseline {
             if node.transport == Transport::Local {
                 commit_enrollment_config(
                     Path::new(destination),
                     Path::new(&remote_temp),
                     baseline,
                 )?;
+                fs::read(destination).map_err(io_error)?
             } else {
-                remote_run(
-                    node,
-                    &shell_join(&[
+                let command = format!(
+                    "{} && {}",
+                    shell_join(&[
                         &node.remote_binary,
                         "internal",
                         "commit-enrollment-config",
@@ -10582,22 +11094,31 @@ fn sync_one_remote_config(
                         "--baseline",
                         baseline,
                     ]),
-                    None,
-                )?;
+                    shell_join(&["/bin/cat", destination])
+                );
+                let output = ssh_output(node, &command, None)?;
+                if !output.status.success() {
+                    return Err((1, command_error("remote config commit failed", &output)));
+                }
+                output.stdout
             }
         } else {
-            remote_run(
-                node,
-                &format!(
-                    "{} && {}",
-                    shell_join(&["/bin/chmod", "600", &remote_temp]),
-                    shell_join(&["/bin/mv", "-f", &remote_temp, destination])
-                ),
-                None,
-            )?;
-        }
-        let installed = ssh_output(node, &shell_join(&["/bin/cat", destination]), None)?;
-        if !installed.status.success() || installed.stdout != candidate.as_bytes() {
+            let command = format!(
+                "{} && {} && {}",
+                shell_join(&["/bin/chmod", "600", &remote_temp]),
+                shell_join(&["/bin/mv", "-f", &remote_temp, destination]),
+                shell_join(&["/bin/cat", destination])
+            );
+            let output = ssh_output(node, &command, None)?;
+            if !output.status.success() {
+                return Err((
+                    1,
+                    command_error("remote config installation failed", &output),
+                ));
+            }
+            output.stdout
+        };
+        if installed != candidate.as_bytes() {
             return Err((
                 1,
                 format!("remote config verification failed after installing {destination}"),
@@ -11173,6 +11694,9 @@ pub(crate) fn ensure_nfs_exports_with_setup(
     operation_id: &str,
     setup_script: Option<&str>,
 ) -> (Vec<bool>, Result<(), String>) {
+    if storage_node.transport == Transport::Storage {
+        return (vec![false; requests.len()], Ok(()));
+    }
     if requests.is_empty() && setup_script.is_none() {
         // A no-op export request must not recover or rewrite an unrelated
         // cluster-wide /etc/exports transaction.
@@ -11217,11 +11741,7 @@ pub(crate) fn ensure_nfs_exports_with_setup(
             );
         }
     }
-    let purpose = requests
-        .iter()
-        .map(|request| format!("{} for {}", request.root, request.client_ip))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let purpose = nfs_export_purpose_summary(requests, "authorize");
     let export_update = if changed || transaction_pending {
         match nfs_exports_update_commands(&candidate, &original, operation_id) {
             Ok(script) => Some(script),
@@ -11234,11 +11754,9 @@ pub(crate) fn ensure_nfs_exports_with_setup(
         return (managed, Ok(()));
     };
     let admin_purpose = match (setup_script.is_some(), changed || transaction_pending) {
-        (true, true) => format!(
-            "install or refresh the mtop power sampler and authorize NFS clients/reload exports: {purpose}"
-        ),
+        (true, true) => format!("configure node services ({} NFS entries)", requests.len()),
         (true, false) => "install or refresh the mtop power sampler".to_owned(),
-        (false, true) => format!("authorize NFS clients and reload exports: {purpose}"),
+        (false, true) => purpose,
         (false, false) => unreachable!("empty administrative batch was filtered above"),
     };
     if setup_script.is_none() {
@@ -11266,6 +11784,37 @@ pub(crate) fn ensure_nfs_exports_with_setup(
                 storage_node.host
             )),
         ),
+    }
+}
+
+fn nfs_export_purpose_summary(requests: &[NfsExportRequest], action: &str) -> String {
+    nfs_export_purpose_summary_for_entries(requests, action, Some(requests.len()))
+}
+
+fn nfs_export_purpose_summary_for_entries(
+    requests: &[NfsExportRequest],
+    action: &str,
+    entries: Option<usize>,
+) -> String {
+    let clients = requests
+        .iter()
+        .map(|request| request.client_ip.as_str())
+        .collect::<BTreeSet<_>>();
+    let target = if clients.len() == 1 {
+        clients
+            .iter()
+            .next()
+            .expect("one client is present")
+            .to_string()
+    } else {
+        format!("{} clients", clients.len())
+    };
+    match entries {
+        Some(entries) => format!(
+            "{action} NFS access for {target} ({entries} {})",
+            if entries == 1 { "entry" } else { "entries" }
+        ),
+        None => format!("{action} NFS access for {target}"),
     }
 }
 
@@ -12594,11 +13143,11 @@ impl AdminAuthorizationAnnouncer {
         let mut messages = Vec::new();
         if !self.guidance_printed {
             messages.push(
-                "Administrator authorization may be requested. If sudo prompts, use the administrator password for the listed account on that Mac; it is separate from the SSH login password.".into(),
+                "Administrator authorization may be requested; SSH login passwords do not authorize sudo.".into(),
             );
             self.guidance_printed = true;
         }
-        messages.push(format!("  {} ({account}): {purpose}", node.host));
+        messages.push(format!("{} ({account}): {purpose}", node.host));
         messages
     }
 }
@@ -12623,9 +13172,7 @@ pub(crate) fn update_nfs_exports(
             if should_fallback_nfs_exports_to_terminal(node, &error, io::stdin().is_terminal()) =>
         {
             let script = nfs_exports_update_commands(candidate, expected_original, operation_id)?;
-            eprintln!(
-                "The background NFS service was denied access to /etc/exports; retrying the same managed transaction from this Terminal session."
-            );
+            eprintln!("Background NFS helper was blocked by macOS; retrying from this Terminal.");
             run_interactive_admin_with_reason(node, purpose, &script).map_err(|terminal_error| {
                 format!(
                     "background NFS service could not update /etc/exports ({error}); Terminal authorization retry failed: {terminal_error}. The transaction is preserved. If the output above reports '/etc/exports: Operation not permitted', grant Full Disk Access to the terminal app in System Settings > Privacy & Security, quit and reopen it, then rerun the same mnode command."
@@ -12685,18 +13232,13 @@ pub(crate) fn remove_managed_nfs_exports(
         .map_err(|(_, error)| format!("cannot inspect NFS exports before removal: {error}"))?;
     let (candidate, statuses, changed) = plan_remove_nfs_exports(&contents, requests)?;
     if changed || transaction_pending {
-        let purpose = requests
-            .iter()
-            .map(|request| format!("{} for {}", request.root, request.client_ip))
-            .collect::<Vec<_>>()
-            .join(", ");
-        update_nfs_exports(
-            node,
-            &candidate,
-            &contents,
-            operation_id,
-            &format!("remove managed NFS authorizations and reload exports: {purpose}"),
-        )?;
+        let exact_entries = statuses.iter().filter(|(removed, _)| *removed).count();
+        let purpose = nfs_export_purpose_summary_for_entries(
+            requests,
+            "remove",
+            (exact_entries > 0).then_some(exact_entries),
+        );
+        update_nfs_exports(node, &candidate, &contents, operation_id, &purpose)?;
     }
     Ok(statuses)
 }
@@ -12904,6 +13446,7 @@ fn candidate_mount_command_with_overlay(
                 needs_mount: unresponsive,
                 force_unmount_existing: unresponsive,
                 allow_existing_contents,
+                profile: nfs_mount_profile_for_transport(storage_node.transport),
             }));
         }
         NamedShareMountStatus::MountedElsewhere(other) => {
@@ -12957,6 +13500,7 @@ fn candidate_mount_command_with_overlay(
         needs_mount: true,
         force_unmount_existing: false,
         allow_existing_contents,
+        profile: nfs_mount_profile_for_transport(storage_node.transport),
     }))
 }
 
@@ -13494,6 +14038,11 @@ fn remove_pending_share(config_path: &Path, state_dir: &Path, share_id: &str) ->
                 share_uuid: share_uuid.to_owned(),
                 label: format!("pending NFS share {share_id}"),
                 allow_existing_contents: false,
+                profile: if external_nfs_server {
+                    NfsMountProfile::Bulk
+                } else {
+                    NfsMountProfile::LowLatency
+                },
             });
             clients.push((node_id.clone(), node.clone(), request));
         }
@@ -13522,6 +14071,7 @@ fn remove_pending_share(config_path: &Path, state_dir: &Path, share_id: &str) ->
                     share_uuid: request.share_uuid.clone(),
                     alias: None,
                     allow_existing_contents: false,
+                    profile: request.profile,
                 })
                 .collect::<Vec<_>>();
             let aliases = aliases
@@ -14037,23 +14587,60 @@ fn share_removal_ssh_unavailable(error: &str) -> bool {
     .any(|needle| error.contains(needle))
 }
 
+fn node_removal_status_unavailable(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    share_removal_ssh_unavailable(&error)
+        || error.contains("node transport timed out")
+        || error.contains("node transport error")
+        || error.contains("connection reset")
+}
+
+fn retry_removal_verification<T>(mut verify: impl FnMut() -> AppResult<T>) -> AppResult<T> {
+    for attempt in 0..REMOVAL_VERIFICATION_ATTEMPTS {
+        match verify() {
+            Ok(value) => return Ok(value),
+            Err(error)
+                if attempt + 1 < REMOVAL_VERIFICATION_ATTEMPTS
+                    && node_removal_status_unavailable(&error.1) =>
+            {
+                thread::sleep(REMOVAL_VERIFICATION_RETRY_DELAY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("removal verification always returns on the final attempt")
+}
+
+fn removal_endpoint_reachable(node: &NodeConfig) -> bool {
+    if node.transport == Transport::Local {
+        return true;
+    }
+    if node_ssh_endpoint_reachable(node) {
+        return true;
+    }
+    ssh_output_with_timeout(node, "/usr/bin/true", None, Duration::from_secs(2))
+        .is_ok_and(|output| output.status.success())
+}
+
 fn share_removal_unavailable_nodes(config: &ClusterConfig) -> BTreeSet<String> {
-    config
+    let jobs = config
         .nodes
         .iter()
-        .filter_map(|(node_id, node)| {
-            if node.transport == Transport::Storage {
-                return None;
-            }
-            let ssh_available = if node.transport == Transport::Local {
-                true
-            } else {
-                ssh_output_with_timeout(node, "/usr/bin/true", None, Duration::from_secs(5))
-                    .is_ok_and(|output| output.status.success())
-            };
-            (!ssh_available).then(|| node_id.clone())
-        })
-        .collect()
+        .filter(|(_, node)| node.transport != Transport::Storage)
+        .map(|(node_id, node)| (node_id.clone(), node.clone()))
+        .collect::<Vec<_>>();
+    run_bounded_node_jobs(jobs, MAX_NODE_PROBE_WORKERS, |(node_id, node)| {
+        let available = if node.transport == Transport::Local {
+            true
+        } else {
+            ssh_output_with_timeout(&node, "/usr/bin/true", None, Duration::from_secs(5))
+                .is_ok_and(|output| output.status.success())
+        };
+        (node_id.clone(), available)
+    })
+    .into_iter()
+    .filter_map(|(node_id, available)| (!available).then_some(node_id))
+    .collect()
 }
 
 fn unavailable_share_client_nodes(
@@ -14311,6 +14898,7 @@ fn retry_deferred_removal_cleanup(
                     share_uuid: entry.share_uuid.clone(),
                     alias: None,
                     allow_existing_contents: false,
+                    profile: NfsMountProfile::LowLatency,
                 })
                 .collect::<Vec<_>>();
             let aliases = clients
@@ -14355,10 +14943,11 @@ fn retry_deferred_removal_cleanup(
                 continue;
             };
             if server.transport == Transport::Storage {
-                deferred.push(format!(
-                    "{old_node_id} export cleanup is operator-managed by external storage node {}",
-                    entry.node_id
-                ));
+                // External providers own their exports. Keeping a tombstone
+                // that macluster can never satisfy makes every later node
+                // operation report the same permanent warning.
+                pending.remove_export_cleanup_exact(&entry);
+                save_deferred_share_cleanup(state_dir, &pending)?;
                 continue;
             }
             if !node_ssh_endpoint_reachable(server) {
@@ -14441,7 +15030,87 @@ fn retry_deferred_removal_cleanup(
         state.operations.insert(key, operation);
     }
     save_admin_state(&state_dir.join("node-admin.json"), state)?;
+    deferred.sort();
+    deferred.dedup();
     Ok(deferred)
+}
+
+fn deferred_removal_exists_for_machine(state: &AdminState, machine_uuid: &str) -> bool {
+    state.operations.values().any(|operation| {
+        operation.action == "remove"
+            && operation.phase == "REMOVED_OFFLINE"
+            && operation
+                .machine_uuid
+                .as_deref()
+                .is_some_and(|recorded| recorded.eq_ignore_ascii_case(machine_uuid))
+    })
+}
+
+fn retry_removed_offline_node_cleanup(
+    config_path: &Path,
+    state_dir: &Path,
+    config: &ClusterConfig,
+    state: &mut AdminState,
+    node_id: &str,
+    connect: Option<&NodeEndpoint>,
+) -> AppResult<Vec<String>> {
+    let operation_key = format!("remove:{node_id}");
+    let operation = state
+        .operations
+        .get(&operation_key)
+        .filter(|operation| operation.action == "remove" && operation.phase == "REMOVED_OFFLINE")
+        .cloned()
+        .ok_or_else(|| {
+            (
+                2,
+                format!("node '{node_id}' has no deferred remote cleanup to retry"),
+            )
+        })?;
+    let previous_digest = operation.old_config_sha256.as_deref().ok_or_else(|| {
+        (
+            1,
+            format!(
+                "cannot retry cleanup for {node_id}: its pre-removal config identity is unavailable"
+            ),
+        )
+    })?;
+    let previous = match read_config_backup_for_operation(config_path, &operation.id)? {
+        Some(previous) => previous,
+        None => read_config_backup_for_digest(config_path, previous_digest)?.ok_or_else(|| {
+            (
+                1,
+                format!(
+                    "cannot retry cleanup for {node_id}: its pre-removal config backup is missing"
+                ),
+            )
+        })?,
+    };
+    let configured = previous.nodes.get(node_id).ok_or_else(|| {
+        (
+            1,
+            format!("cannot retry cleanup for {node_id}: the pre-removal backup does not contain the node"),
+        )
+    })?;
+    let connection = removal_connection_from_state(node_id, configured, connect, state)?;
+    validate_removal_address(node_id, &connection, &local_ipv4_addresses()?)?;
+    if !removal_endpoint_reachable(&connection) {
+        return Err((
+            1,
+            format!(
+                "deferred cleanup for {node_id} remains pending because {} is unreachable",
+                connection.host
+            ),
+        ));
+    }
+    let machine_uuid = removal_remote_machine_uuid(&connection)?;
+    validate_removal_identity(
+        node_id,
+        configured,
+        state.machine_uuids.get(node_id).map(String::as_str),
+        &machine_uuid,
+    )?;
+    check_remote_idle_for_removal(&connection, node_id, config_path).into_app_result()?;
+    retry_deferred_removal_cleanup(state_dir, config, state, &connection, &machine_uuid)
 }
 
 fn retry_deferred_share_client_cleanup(
@@ -14532,6 +15201,7 @@ fn retry_deferred_share_client_cleanup(
                 share_uuid: entry.share_uuid.clone(),
                 alias: None,
                 allow_existing_contents: false,
+                profile: NfsMountProfile::LowLatency,
             }],
             NamedShareMountStatus::NotMounted => Vec::new(),
             NamedShareMountStatus::MountedElsewhere(actual) => {
@@ -15354,6 +16024,7 @@ fn remove_registered_share(
                         share_uuid: share_uuid.to_owned(),
                         alias: None,
                         allow_existing_contents: false,
+                        profile: nfs_mount_profile_for_transport(server.transport),
                     });
                 }
                 NamedShareMountStatus::NotMounted => {}
@@ -15964,6 +16635,214 @@ pub(crate) fn pending_removal_connection(
     removal_connection_node(node_id, node, None, endpoint, recorded_uuid)
 }
 
+fn only_agent_update_fields_changed(previous: &ClusterConfig, current: &ClusterConfig) -> bool {
+    if previous.nodes.len() != current.nodes.len() {
+        return false;
+    }
+    let mut normalized = previous.clone();
+    for (node_id, current_node) in &current.nodes {
+        let Some(previous_node) = normalized.nodes.get_mut(node_id) else {
+            return false;
+        };
+        previous_node.remote_binary = current_node.remote_binary.clone();
+        previous_node.machine_uuid = current_node.machine_uuid.clone();
+        previous_node.execution_uid = current_node.execution_uid;
+    }
+    normalized == *current
+}
+
+fn completed_config_change_allows_removal(
+    config_path: &Path,
+    current_source: &str,
+    current_config: &ClusterConfig,
+    current_digest: &str,
+    state: &AdminState,
+    node_id: &str,
+) -> AppResult<Option<String>> {
+    for operation in state.operations.values().filter(|operation| {
+        operation.phase == "READY"
+            && operation.candidate_config_sha256.as_deref() == Some(current_digest)
+    }) {
+        let Some(previous_digest) = operation.old_config_sha256.as_deref() else {
+            continue;
+        };
+        let Some(previous_config) = read_config_backup_for_digest(config_path, previous_digest)?
+        else {
+            continue;
+        };
+        let compatible = match operation.action.as_str() {
+            "update" => only_agent_update_fields_changed(&previous_config, current_config),
+            "add" if operation.node_id == node_id => {
+                let final_source =
+                    remove_node_from_config(current_source, current_config, node_id)?;
+                let final_config =
+                    ClusterConfig::parse(&final_source).map_err(|error| (2, error.to_string()))?;
+                only_agent_update_fields_changed(&previous_config, &final_config)
+            }
+            _ => false,
+        };
+        if compatible {
+            return Ok(Some(operation.id.clone()));
+        }
+    }
+    Ok(None)
+}
+
+fn removal_operation_backup_matches_current(
+    config_path: &Path,
+    operation: &NodeOperation,
+    current_config: &ClusterConfig,
+    current_digest: &str,
+) -> AppResult<bool> {
+    if operation.action != "remove" || operation.id.is_empty() {
+        return Ok(false);
+    }
+    let file_name = config_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config");
+    let backup = config_path.with_file_name(format!("{file_name}.macluster-{}.bak", operation.id));
+    let metadata = match fs::symlink_metadata(&backup) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(io_error(error)),
+    };
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 4 * 1024 * 1024
+    {
+        return Ok(false);
+    }
+    let bytes = fs::read(&backup).map_err(io_error)?;
+    if sha256_hex(&bytes).map_err(|error| (1, error.to_string()))? == current_digest {
+        return Ok(true);
+    }
+    let source = std::str::from_utf8(&bytes)
+        .map_err(|_| (1, "node removal backup is not valid UTF-8".into()))?;
+    let previous = ClusterConfig::parse(source)
+        .map_err(|error| (1, format!("node removal backup is invalid: {error}")))?;
+    Ok(only_agent_update_fields_changed(&previous, current_config))
+}
+
+fn repair_reapplied_completed_removal(
+    config_path: &Path,
+    current_source: &str,
+    current_config: &ClusterConfig,
+    state: &AdminState,
+) -> AppResult<Option<(String, ClusterConfig)>> {
+    let current_digest =
+        sha256_hex(current_source.as_bytes()).map_err(|error| (1, error.to_string()))?;
+    let mut repairs = Vec::new();
+    for operation in state.operations.values().filter(|operation| {
+        operation.action == "remove"
+            && matches!(operation.phase.as_str(), "REMOVED" | "REMOVED_OFFLINE")
+            && current_config.nodes.contains_key(&operation.node_id)
+    }) {
+        // A completed add for the exact active config is authoritative. Keep it
+        // even when an older removal record still exists.
+        if state.operations.values().any(|candidate| {
+            candidate.action == "add"
+                && candidate.phase == "READY"
+                && candidate.node_id == operation.node_id
+                && candidate.candidate_config_sha256.as_deref() == Some(current_digest.as_str())
+                && candidate.old_config_sha256.as_deref()
+                    == operation.candidate_config_sha256.as_deref()
+        }) {
+            continue;
+        }
+        let Some(previous_digest) = operation.old_config_sha256.as_deref() else {
+            continue;
+        };
+        let Some(previous_config) = read_config_backup_for_digest(config_path, previous_digest)?
+        else {
+            continue;
+        };
+        // Agent updates may legitimately change binary and identity fields
+        // while unrelated maintenance races with removal. Treat only those
+        // fields as equivalent to the exact pre-removal topology.
+        if operation.candidate_config_sha256.as_deref() != Some(current_digest.as_str())
+            && only_agent_update_fields_changed(&previous_config, current_config)
+        {
+            repairs.push((operation.node_id.clone(), operation.id.clone()));
+        }
+    }
+
+    if repairs.is_empty() {
+        return Ok(None);
+    }
+    let mut repaired_source = current_source.to_owned();
+    let mut repaired_config = current_config.clone();
+    for (node_id, _) in &repairs {
+        repaired_source = remove_node_from_config(&repaired_source, &repaired_config, node_id)?;
+        repaired_config =
+            ClusterConfig::parse(&repaired_source).map_err(|error| (2, error.to_string()))?;
+    }
+    let operation_id = repairs
+        .first()
+        .map(|(_, operation_id)| operation_id.as_str())
+        .expect("repairs is not empty");
+    backup_config(config_path, operation_id)?;
+    atomic_write(config_path, repaired_source.as_bytes())?;
+    let nodes = repairs
+        .iter()
+        .map(|(node_id, _)| node_id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    eprintln!(
+        "Warning: recovered a stale pre-removal config for {nodes}; the completed removal remains authoritative."
+    );
+    Ok(Some((repaired_source, repaired_config)))
+}
+
+fn removal_nfs_export_cleanup_plan(
+    config: &ClusterConfig,
+    node_id: &str,
+) -> BTreeMap<String, Vec<(Option<String>, NfsExportRequest)>> {
+    let mut grouped = BTreeMap::new();
+    grouped
+        .entry(config.storage_server.as_str().to_owned())
+        .or_insert_with(Vec::new)
+        .push((
+            None,
+            NfsExportRequest {
+                root: config.primary_source_root().to_string_lossy().into_owned(),
+                client_ip: config
+                    .nodes
+                    .get(node_id)
+                    .map(|node| node.host.to_string())
+                    .unwrap_or_default(),
+                share_uuid: config.share_uuid.clone(),
+                node_id: node_id.to_owned(),
+            },
+        ));
+    for (share_id, share) in &config.shares {
+        if config
+            .nodes
+            .get(share.server.as_str())
+            .is_some_and(|server| server.transport == Transport::Storage)
+        {
+            // External providers own their export lifecycle. SSH reachability
+            // to the provider must never decide whether node removal finished.
+            continue;
+        }
+        grouped
+            .entry(share.server.as_str().to_owned())
+            .or_insert_with(Vec::new)
+            .push((
+                Some(share_id.clone()),
+                NfsExportRequest {
+                    root: share.source_root.to_string_lossy().into_owned(),
+                    client_ip: config
+                        .nodes
+                        .get(node_id)
+                        .map(|node| node.host.to_string())
+                        .unwrap_or_default(),
+                    share_uuid: share.share_uuid.clone(),
+                    node_id: node_id.to_owned(),
+                },
+            ));
+    }
+    grouped
+}
+
 fn remove_node(
     config_path: &Path,
     state_dir: &Path,
@@ -15978,6 +16857,49 @@ fn remove_node(
             read_admin_state(&state_dir.join("node-admin.json"), config_path, state_dir)?;
         let connection = removal_connection_from_state(node_id, node, connect, &initial_state)?;
         validate_removal_address(node_id, &connection, &local_ipv4_addresses()?)?;
+    } else {
+        let journal_path = state_dir.join("node-admin.json");
+        let initial_state = journal_path
+            .is_file()
+            .then(|| read_admin_state(&journal_path, config_path, state_dir))
+            .transpose()?;
+        let remove_operation = initial_state
+            .as_ref()
+            .and_then(|state| state.operations.get(&format!("remove:{node_id}")));
+        if remove_operation.is_some_and(|operation| operation.phase == "REMOVED") {
+            println!("Node {node_id} has already been removed.");
+            return Ok(());
+        }
+        let pending_add = initial_state.as_ref().is_some_and(|state| {
+            state.operations.values().any(|operation| {
+                operation.action == "add"
+                    && operation.node_id == node_id
+                    && !matches!(operation.phase.as_str(), "READY" | "ABORTED")
+            })
+        });
+        let ready_add = initial_state.as_ref().is_some_and(|state| {
+            state.operations.values().any(|operation| {
+                operation.action == "add"
+                    && operation.node_id == node_id
+                    && operation.phase == "READY"
+            })
+        });
+        let aborted_add = initial_state.as_ref().is_some_and(|state| {
+            state.operations.values().any(|operation| {
+                operation.action == "add"
+                    && operation.node_id == node_id
+                    && operation.phase == "ABORTED"
+            })
+        });
+        let removal_recovery_needed =
+            remove_operation.is_some_and(|operation| operation.phase == "REMOVED_OFFLINE");
+        if !pending_add && !ready_add && !removal_recovery_needed && aborted_add {
+            println!("Enrollment for {node_id} was already cancelled; its ID remains reserved.");
+            return Ok(());
+        }
+        if !pending_add && !ready_add && !removal_recovery_needed {
+            return Err((2, format!("node '{node_id}' is not configured")));
+        }
     }
     let maintenance_scope = if initial_config.nodes.contains_key(node_id) {
         MaintenanceScope::Nodes(vec![
@@ -16004,15 +16926,42 @@ fn remove_node(
         })?;
         fs::create_dir_all(state_dir).map_err(io_error)?;
         let config_path = config_path.canonicalize().map_err(io_error)?;
-        let config_source = fs::read_to_string(&config_path).map_err(io_error)?;
-        let config =
+        let mut config_source = fs::read_to_string(&config_path).map_err(io_error)?;
+        let mut config =
             ClusterConfig::parse(&config_source).map_err(|error| (2, error.to_string()))?;
         let journal_path = state_dir.join("node-admin.json");
         let mut state = read_admin_state(&journal_path, &config_path, state_dir)?;
+        if let Some((repaired_source, repaired_config)) =
+            repair_reapplied_completed_removal(&config_path, &config_source, &config, &state)?
+        {
+            config_source = repaired_source;
+            config = repaired_config;
+        }
         let operation_key = format!("remove:{node_id}");
         if !config.nodes.contains_key(node_id) {
             if let Some(mut operation) = state.operations.get(&operation_key).cloned() {
-                if matches!(operation.phase.as_str(), "REMOVED" | "REMOVED_OFFLINE") {
+                if operation.action == "remove" && operation.phase == "REMOVED_OFFLINE" {
+                    let deferred = retry_removed_offline_node_cleanup(
+                        &config_path,
+                        state_dir,
+                        &config,
+                        &mut state,
+                        node_id,
+                        connect,
+                    )?;
+                    if deferred.is_empty() {
+                        println!("Finished deferred remote cleanup for {node_id}.");
+                        return Ok(());
+                    }
+                    return Err((
+                        1,
+                        format!(
+                            "remote cleanup for {node_id} remains deferred: {}",
+                            deferred.join("; ")
+                        ),
+                    ));
+                }
+                if operation.phase == "REMOVED" {
                     println!("Node {node_id} has already been removed.");
                     return Ok(());
                 }
@@ -16221,31 +17170,50 @@ fn remove_node(
         let connection_node = removal_connection_from_state(node_id, &node, connect, &state)?;
         validate_removal_address(node_id, &connection_node, &local_ipv4_addresses()?)?;
         let mut endpoint_offline = connection_node.transport == Transport::Ssh
-            && !node_ssh_endpoint_reachable(&connection_node);
+            && !removal_endpoint_reachable(&connection_node);
+        let mut verification_error = endpoint_offline
+            .then(|| "SSH endpoint did not answer TCP or authenticated SSH probes".to_owned());
         let machine_uuid = if endpoint_offline {
             node.machine_uuid
                 .clone()
                 .or_else(|| state.machine_uuids.get(node_id).cloned())
         } else {
-            match removal_remote_machine_uuid(&connection_node) {
-                Ok(machine_uuid) => {
-                    validate_removal_identity(
-                        node_id,
-                        &node,
-                        state.machine_uuids.get(node_id).map(String::as_str),
-                        &machine_uuid,
-                    )?;
-                    check_remote_idle(&connection_node, node_id, &config_path)?;
-                    state
-                        .machine_uuids
-                        .insert(node_id.to_owned(), machine_uuid.clone());
-                    Some(machine_uuid)
+            match removal_remote_identity_and_idle(&connection_node, node_id, &config_path) {
+                Ok((identity, idle)) => {
+                    if let RemovalIdleCheckOutcome::ConfirmedBusy(error)
+                    | RemovalIdleCheckOutcome::Error(error) = idle
+                    {
+                        return Err((1, error));
+                    }
+                    match identity {
+                        Ok(machine_uuid) => {
+                            validate_removal_identity(
+                                node_id,
+                                &node,
+                                state.machine_uuids.get(node_id).map(String::as_str),
+                                &machine_uuid,
+                            )?;
+                            if let RemovalIdleCheckOutcome::Unavailable(error) = idle {
+                                endpoint_offline = true;
+                                verification_error = Some(error);
+                            }
+                            state
+                                .machine_uuids
+                                .insert(node_id.to_owned(), machine_uuid.clone());
+                            Some(machine_uuid)
+                        }
+                        Err((_, error)) => {
+                            endpoint_offline = true;
+                            verification_error = Some(error);
+                            node.machine_uuid
+                                .clone()
+                                .or_else(|| state.machine_uuids.get(node_id).cloned())
+                        }
+                    }
                 }
                 Err((_, error)) => {
                     endpoint_offline = true;
-                    eprintln!(
-                        "Warning: cannot verify {node_id} identity for immediate remote cleanup: {error}"
-                    );
+                    verification_error = Some(error);
                     node.machine_uuid
                         .clone()
                         .or_else(|| state.machine_uuids.get(node_id).cloned())
@@ -16253,9 +17221,11 @@ fn remove_node(
             }
         };
         if endpoint_offline {
+            let reason = verification_error
+                .as_deref()
+                .unwrap_or("removal verification did not complete");
             eprintln!(
-                "Warning: {node_id} at {} is unreachable; detaching it locally and deferring exact remote cleanup until this Mac is reachable or re-enrolled.",
-                connection_node.host
+                "Warning: {node_id} was detached locally because removal verification failed. {reason}. Rerun `mnode -rm {node_id}` to retry remote cleanup."
             );
         }
         let mut smb_cleanup_node = connection_node.clone();
@@ -16271,10 +17241,15 @@ fn remove_node(
         } else {
             cleanup_smb_credentials_for_node_removal(&config, node_id, &smb_cleanup_node)
         };
-        for warning in smb_warnings {
-            eprintln!(
+        match smb_warnings.as_slice() {
+            [] => {}
+            [warning] => eprintln!(
                 "Warning: SMB credential cleanup for removed node {node_id} was deferred: {warning}"
-            );
+            ),
+            warnings => eprintln!(
+                "Warning: SMB credential cleanup for removed node {node_id} was deferred for {} share(s); node removal continues and `mnode --failed` will report the retry state.",
+                warnings.len()
+            ),
         }
 
         state.reserved_node_ids.insert(node_id.to_owned());
@@ -16335,13 +17310,28 @@ fn remove_node(
         let matches_pending_candidate =
             operation.candidate_config_sha256.as_deref() == Some(current_digest.as_str());
         if !matches_old && !matches_pending_candidate {
-            return Err((
-            1,
-            "cluster config changed since this node removal began; refusing to overwrite it. Inspect the config and node-admin journal before retrying".into(),
-        ));
-        }
-        if matches_pending_candidate && !matches_old {
+            let completed_change = completed_config_change_allows_removal(
+                &config_path,
+                &config_source,
+                &config,
+                &current_digest,
+                &state,
+                node_id,
+            )?;
+            let restored_backup = removal_operation_backup_matches_current(
+                &config_path,
+                &operation,
+                &config,
+                &current_digest,
+            )?;
+            if completed_change.is_none() && !restored_backup {
+                return Err((
+                    1,
+                    "cluster config changed since this node removal began; refusing to overwrite it. Inspect the config and node-admin journal before retrying".into(),
+                ));
+            }
             operation.old_config_sha256 = Some(current_digest.clone());
+            operation.candidate_config_sha256 = Some(current_digest.clone());
         }
         operation.phase = "REMOVAL_PENDING".into();
         operation.detail = Some("node removal is pending; checking queue and NFS state".into());
@@ -16386,7 +17376,6 @@ fn remove_node(
             save_admin_state(&journal_path, &state)?;
             backup_config(&config_path, &operation.id)?;
             atomic_write(&config_path, detached.as_bytes())?;
-            operation.old_config_sha256 = operation.candidate_config_sha256.clone();
             operation.detail = Some("node is detached from scheduling; NFS cleanup remains".into());
             state
                 .operations
@@ -16395,7 +17384,13 @@ fn remove_node(
         }
 
         let mut deferred_remote_cleanup = endpoint_offline;
+        let mut deferred_reasons = Vec::new();
         if endpoint_offline {
+            deferred_reasons.push(
+                verification_error
+                    .clone()
+                    .unwrap_or_else(|| "node verification did not complete".into()),
+            );
             remember_deferred_client_cleanup_for_removed_node(
                 &config,
                 state_dir,
@@ -16435,41 +17430,15 @@ fn remove_node(
             ));
         }
 
-        let mut export_requests_by_server: BTreeMap<
-            String,
-            Vec<(Option<String>, NfsExportRequest)>,
-        > = BTreeMap::new();
-        export_requests_by_server
-            .entry(config.storage_server.as_str().to_owned())
-            .or_default()
-            .push((
-                None,
-                NfsExportRequest {
-                    root: config.primary_source_root().to_string_lossy().into_owned(),
-                    client_ip: node.host.to_string(),
-                    share_uuid: config.share_uuid.clone(),
-                    node_id: node_id.to_owned(),
-                },
-            ));
-        for (share_id, share) in &config.shares {
-            export_requests_by_server
-                .entry(share.server.as_str().to_owned())
-                .or_default()
-                .push((
-                    Some(share_id.clone()),
-                    NfsExportRequest {
-                        root: share.source_root.to_string_lossy().into_owned(),
-                        client_ip: node.host.to_string(),
-                        share_uuid: share.share_uuid.clone(),
-                        node_id: node_id.to_owned(),
-                    },
-                ));
-        }
+        let export_requests_by_server = removal_nfs_export_cleanup_plan(&config, node_id);
         let mut removed_export = false;
         let mut still_authorized = false;
         let mut removed_share_exports = Vec::new();
         for (server_id, labelled_requests) in export_requests_by_server {
             let export_server = &config.nodes[&server_id];
+            if export_server.transport == Transport::Storage {
+                continue;
+            }
             let requests = labelled_requests
                 .iter()
                 .map(|(_, request)| request.clone())
@@ -16488,6 +17457,7 @@ fn remove_node(
                     )?;
                 }
                 deferred_remote_cleanup = true;
+                deferred_reasons.push(format!("NFS export server {server_id} is unreachable"));
                 continue;
             }
             let statuses = match remove_managed_nfs_exports(export_server, &requests, &operation.id)
@@ -16505,17 +17475,9 @@ fn remove_node(
                         )?;
                     }
                     deferred_remote_cleanup = true;
-                    let subject = labelled_requests
-                        .iter()
-                        .find_map(|(share_id, _)| share_id.as_deref())
-                        .map_or_else(
-                            || "primary NFS export".to_owned(),
-                            |id| format!("share {id}"),
-                        );
-                    eprintln!(
-                        "Warning: cleanup of {subject} on {} is deferred: {error}",
-                        export_server.host
-                    );
+                    deferred_reasons
+                        .push(format!("NFS export cleanup on {server_id} failed: {error}"));
+                    eprintln!("Warning: NFS export cleanup is deferred; see `mnode --failed`.");
                     continue;
                 }
             };
@@ -16536,16 +17498,34 @@ fn remove_node(
         let current_source = fs::read_to_string(&config_path).map_err(io_error)?;
         let current_digest =
             sha256_hex(current_source.as_bytes()).map_err(|error| (1, error.to_string()))?;
+        let current_config =
+            ClusterConfig::parse(&current_source).map_err(|error| (2, error.to_string()))?;
         if operation.old_config_sha256.as_deref() != Some(current_digest.as_str())
             && operation.candidate_config_sha256.as_deref() != Some(current_digest.as_str())
         {
-            return Err((
-            1,
-            "cluster config changed during node removal; refusing to overwrite it. Inspect the config and node-admin journal before retrying".into(),
-        ));
+            let completed_change = completed_config_change_allows_removal(
+                &config_path,
+                &current_source,
+                &current_config,
+                &current_digest,
+                &state,
+                node_id,
+            )?;
+            let restored_backup = removal_operation_backup_matches_current(
+                &config_path,
+                &operation,
+                &current_config,
+                &current_digest,
+            )?;
+            if completed_change.is_none() && !restored_backup {
+                return Err((
+                    1,
+                    "cluster config changed during node removal; refusing to overwrite it. Inspect the config and node-admin journal before retrying".into(),
+                ));
+            }
+            operation.old_config_sha256 = Some(current_digest.clone());
+            operation.candidate_config_sha256 = Some(current_digest.clone());
         }
-        let current_config =
-            ClusterConfig::parse(&current_source).map_err(|error| (2, error.to_string()))?;
         let final_source = remove_node_from_config(&current_source, &current_config, node_id)?;
         backup_config(&config_path, &operation.id)?;
         operation.old_config_sha256 = Some(current_digest);
@@ -16571,9 +17551,8 @@ fn remove_node(
             sync_remote_configs_online_nodes(&final_config, &final_source, state_dir, &operation.id)
         {
             deferred_remote_cleanup = true;
-            eprintln!(
-                "Warning: node {node_id} is removed locally, but peer config synchronization is deferred: {error}"
-            );
+            deferred_reasons.push(format!("peer config synchronization failed: {error}"));
+            eprintln!("Warning: peer config synchronization is deferred; local removal completed.");
         }
         operation.phase = if deferred_remote_cleanup {
             "REMOVED_OFFLINE".into()
@@ -16582,31 +17561,36 @@ fn remove_node(
         };
         operation.detail = deferred_remote_cleanup.then(|| {
             format!(
-                "removed locally; exact remote, peer-config, and storage cleanup is deferred until {} is reachable or re-enrolled",
-                connection_node.host
+                "removed locally; remote cleanup is deferred: {} (retry with `mnode -rm {node_id}`)",
+                if deferred_reasons.is_empty() {
+                    "the remote cleanup stage did not complete".to_owned()
+                } else {
+                    deferred_reasons.join("; ")
+                },
             )
         });
         state.operations.insert(operation_key, operation);
         save_admin_state(&journal_path, &state)?;
-        println!("Removed node {node_id} from the local cluster configuration.");
+        println!("Removed {node_id} from the local cluster configuration.");
         if deferred_remote_cleanup {
             println!(
-                "Remote cleanup is deferred; scheduling is no longer blocked by {node_id}. Re-enrolling the same Mac will resume exact cleanup."
+                "Remote cleanup is deferred; rerun `mnode -rm {node_id}` when its Agent answers."
             );
         }
-        if removed_export {
-            println!("Removed its macluster-managed NFS export entry.");
-        } else if still_authorized {
+        let removed_export_count =
+            usize::from(removed_export).saturating_add(removed_share_exports.len());
+        if removed_export_count > 0 {
             println!(
-                "Warning: an operator-managed NFS export still authorizes {}; it was left unchanged.",
-                node.host
+                "Removed {removed_export_count} macluster-managed NFS export entr{}.",
+                if removed_export_count == 1 {
+                    "y"
+                } else {
+                    "ies"
+                }
             );
         }
-        if !removed_share_exports.is_empty() {
-            println!(
-                "Removed managed client exports for share(s): {}.",
-                removed_share_exports.join(", ")
-            );
+        if still_authorized {
+            println!("Warning: {node_id} remains authorized by an operator-managed NFS export.");
         }
         Ok(())
     })();
@@ -16659,6 +17643,232 @@ pub(crate) fn check_remote_idle(
         ));
     }
     Ok(())
+}
+
+fn verify_existing_node_for_enrollment(
+    node: &NodeConfig,
+    node_id: &str,
+    local_config_path: &Path,
+) -> AppResult<String> {
+    let (identity, idle) = thread::scope(|scope| {
+        let identity = scope.spawn(|| remote_machine_uuid(node));
+        let idle = scope.spawn(|| check_remote_idle(node, node_id, local_config_path));
+        let identity = identity
+            .join()
+            .map_err(|_| (1, "existing-node identity probe panicked".into()));
+        let idle = idle
+            .join()
+            .map_err(|_| (1, "existing-node idle probe panicked".into()));
+        (identity, idle)
+    });
+    let identity = identity??;
+    idle??;
+    Ok(identity)
+}
+
+fn check_configured_nodes_idle(config: &ClusterConfig, config_path: &Path) -> AppResult<()> {
+    let jobs = config
+        .nodes
+        .iter()
+        .filter(|(node_id, _)| config.is_operational_node(node_id))
+        .map(|(node_id, node)| (node_id.clone(), node.clone()))
+        .collect::<Vec<_>>();
+    let results = run_bounded_node_jobs(jobs, MAX_NODE_PROBE_WORKERS, |(node_id, node)| {
+        (
+            node_id.clone(),
+            check_remote_idle(node, node_id, config_path),
+        )
+    });
+    for (_, result) in results {
+        result?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum RemovalAgentStateProbeOutcome {
+    Idle,
+    Busy(String),
+    Unavailable(String),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum RemovalIdleCheckOutcome {
+    Idle,
+    ConfirmedBusy(String),
+    Unavailable(String),
+    Error(String),
+}
+
+impl RemovalIdleCheckOutcome {
+    fn into_app_result(self) -> AppResult<()> {
+        match self {
+            Self::Idle => Ok(()),
+            Self::ConfirmedBusy(error) | Self::Unavailable(error) | Self::Error(error) => {
+                Err((1, error))
+            }
+        }
+    }
+}
+
+fn resolve_removal_idle_check(
+    node_id: &str,
+    probe: RemovalAgentStateProbeOutcome,
+    status_fallback: impl FnOnce() -> AppResult<()>,
+) -> RemovalIdleCheckOutcome {
+    match probe {
+        RemovalAgentStateProbeOutcome::Idle => RemovalIdleCheckOutcome::Idle,
+        RemovalAgentStateProbeOutcome::Busy(busy_reason) => match status_fallback() {
+            Ok(()) => RemovalIdleCheckOutcome::Idle,
+            Err((_, status_error)) => RemovalIdleCheckOutcome::ConfirmedBusy(format!(
+                "cannot remove {node_id}; direct Agent state confirmed busy ({busy_reason}); Agent Status fallback failed: {status_error}"
+            )),
+        },
+        RemovalAgentStateProbeOutcome::Unavailable(probe_error) => match status_fallback() {
+            Ok(()) => RemovalIdleCheckOutcome::Idle,
+            Err((_, status_error)) => {
+                let message = format!(
+                    "direct Agent state verification failed: {probe_error}; Agent Status fallback failed: {status_error}"
+                );
+                if node_removal_status_unavailable(&status_error) {
+                    RemovalIdleCheckOutcome::Unavailable(message)
+                } else {
+                    RemovalIdleCheckOutcome::Error(message)
+                }
+            }
+        },
+    }
+}
+
+fn check_remote_idle_for_removal(
+    node: &NodeConfig,
+    node_id: &str,
+    local_config_path: &Path,
+) -> RemovalIdleCheckOutcome {
+    let probe = probe_removal_agent_state(node);
+    resolve_removal_idle_check(node_id, probe, || {
+        retry_removal_verification(|| check_remote_idle(node, node_id, local_config_path))
+    })
+}
+
+fn removal_remote_identity_and_idle(
+    node: &NodeConfig,
+    node_id: &str,
+    local_config_path: &Path,
+) -> AppResult<(AppResult<String>, RemovalIdleCheckOutcome)> {
+    let (identity, idle) = thread::scope(|scope| {
+        let identity = scope.spawn(|| removal_remote_machine_uuid(node));
+        let idle = scope.spawn(|| check_remote_idle_for_removal(node, node_id, local_config_path));
+        let identity = identity
+            .join()
+            .map_err(|_| (1, "removal identity probe panicked".into()));
+        let idle = idle
+            .join()
+            .map_err(|_| (1, "removal Agent-state probe panicked".into()));
+        (identity, idle)
+    });
+    let idle = idle?;
+    let identity = identity?;
+    Ok((identity, idle))
+}
+
+fn probe_removal_agent_state(node: &NodeConfig) -> RemovalAgentStateProbeOutcome {
+    let bytes = if node.transport == Transport::Local {
+        let path = macluster_agent::default_state_dir().join("agent-state.json");
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                if !metadata.is_file()
+                    || metadata.file_type().is_symlink()
+                    || metadata.len() > REMOVAL_AGENT_STATE_LIMIT_BYTES
+                    || metadata.uid()
+                        != node
+                            .execution_uid
+                            .unwrap_or_else(|| unsafe { libc::geteuid() })
+                    || metadata.permissions().mode() & 0o077 != 0
+                {
+                    return RemovalAgentStateProbeOutcome::Unavailable(format!(
+                        "Agent state {} has unsafe ownership, type, or permissions",
+                        path.display()
+                    ));
+                }
+                match fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        return RemovalAgentStateProbeOutcome::Unavailable(format!(
+                            "cannot read Agent state {}: {error}",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return RemovalAgentStateProbeOutcome::Idle;
+            }
+            Err(error) => {
+                return RemovalAgentStateProbeOutcome::Unavailable(format!(
+                    "cannot inspect Agent state {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    } else {
+        let expected_uid = node
+            .execution_uid
+            .map(|uid| uid.to_string())
+            .unwrap_or_default();
+        let script = format!(
+            "expected_uid={expected_uid}\n\
+[ -n \"$expected_uid\" ] || expected_uid=$(/usr/bin/id -u)\n\
+path=\"$HOME/Library/Application Support/macluster/agent/agent-state.json\"\n\
+if [ -L \"$path\" ]; then echo 'Agent state path is a symlink' >&2; exit 2; fi\n\
+if [ ! -e \"$path\" ]; then exit 64; fi\n\
+[ -f \"$path\" ] || {{ echo 'Agent state path is not a regular file' >&2; exit 2; }}\n\
+[ \"$(/usr/bin/stat -f '%u' \"$path\")\" = \"$expected_uid\" ] || {{ echo 'Agent state owner changed' >&2; exit 2; }}\n\
+[ \"$(/usr/bin/stat -f '%Lp' \"$path\")\" = 600 ] || {{ echo 'Agent state permissions changed' >&2; exit 2; }}\n\
+[ \"$(/usr/bin/stat -f '%z' \"$path\")\" -le {REMOVAL_AGENT_STATE_LIMIT_BYTES} ] || {{ echo 'Agent state is too large' >&2; exit 2; }}\n\
+/bin/cat \"$path\""
+        );
+        let output = match ssh_output_with_timeout(node, &script, None, REMOVAL_IDENTITY_TIMEOUT) {
+            Ok(output) => output,
+            Err((_, error)) => return RemovalAgentStateProbeOutcome::Unavailable(error),
+        };
+        match output.status.code() {
+            Some(0) => output.stdout,
+            Some(64) => return RemovalAgentStateProbeOutcome::Idle,
+            _ => {
+                return RemovalAgentStateProbeOutcome::Unavailable(command_error(
+                    "cannot inspect the remote Agent state",
+                    &output,
+                ));
+            }
+        }
+    };
+    parse_removal_agent_state(&bytes)
+}
+
+fn parse_removal_agent_state(bytes: &[u8]) -> RemovalAgentStateProbeOutcome {
+    let state: RemovalAgentStateProbe = match serde_json::from_slice(bytes) {
+        Ok(state) => state,
+        Err(error) => {
+            return RemovalAgentStateProbeOutcome::Unavailable(format!(
+                "invalid Agent state: {error}"
+            ));
+        }
+    };
+    let Some(active) = state.active else {
+        return RemovalAgentStateProbeOutcome::Idle;
+    };
+    if active.log_sync_pending {
+        RemovalAgentStateProbeOutcome::Busy(
+            "Agent still has pending task output synchronization".into(),
+        )
+    } else if active.phase == RuntimePhase::Idle
+        || (active.terminal_state.is_some() && !active.log_sync_pending)
+    {
+        RemovalAgentStateProbeOutcome::Idle
+    } else {
+        RemovalAgentStateProbeOutcome::Busy(format!("Agent is not idle ({:?})", active.phase))
+    }
 }
 
 fn enrollment_controller_epoch(state_dir: &Path) -> Result<ControllerEpoch, String> {
@@ -16819,6 +18029,7 @@ struct NodeNfsMapping {
     protocol: StorageProtocol,
     state: &'static str,
     kind: &'static str,
+    external_storage: bool,
     source_node: String,
     source_uri: String,
     target: String,
@@ -16871,14 +18082,12 @@ fn node_nfs_mappings(
         &config.shared_root,
         StorageProtocol::Nfs,
         state(health.map(|health| health.primary_share_ready)),
+        config
+            .nodes
+            .get(config.storage_server.as_str())
+            .is_some_and(|server| server.transport == Transport::Storage),
     )];
     for (name, share) in &config.shares {
-        if share.protocol == StorageProtocol::Smb
-            && node_id != share.server.as_str()
-            && !config.is_compute_node(node_id)
-        {
-            continue;
-        }
         mappings.push(nfs_mapping(
             node_id,
             if name == "primary" {
@@ -16891,6 +18100,10 @@ fn node_nfs_mappings(
             &share.mount_root,
             share.protocol,
             state(health.and_then(|health| health.shares.get(name).copied())),
+            config
+                .nodes
+                .get(share.server.as_str())
+                .is_some_and(|server| server.transport == Transport::Storage),
         ));
     }
     mappings
@@ -16904,6 +18117,7 @@ fn nfs_mapping(
     target: &Path,
     protocol: StorageProtocol,
     state: &'static str,
+    external_storage: bool,
 ) -> NodeNfsMapping {
     NodeNfsMapping {
         name: name.to_owned(),
@@ -16916,6 +18130,7 @@ fn nfs_mapping(
         } else {
             "ALIAS"
         },
+        external_storage,
         source_node: server_id.to_owned(),
         source_uri: format!("{protocol}://{server_id}{}", source.to_string_lossy()),
         target: target.to_string_lossy().into_owned(),
@@ -16955,13 +18170,22 @@ fn aggregate_nfs_mappings(rows: &[NodeListRow]) -> Vec<NodeNfsMapping> {
         );
         if let Some(index) = indexes.get(&key).copied() {
             let current = &mut mappings[index];
-            current.state = if current.state == "PENDING" || mapping.state == "PENDING" {
+            current.state = if current.external_storage || mapping.external_storage {
+                if current.state == "READY" || mapping.state == "READY" {
+                    "READY"
+                } else if current.state == "PENDING" || mapping.state == "PENDING" {
+                    "PENDING"
+                } else {
+                    "UNKNOWN"
+                }
+            } else if current.state == "PENDING" || mapping.state == "PENDING" {
                 "PENDING"
             } else if current.state == "UNKNOWN" || mapping.state == "UNKNOWN" {
                 "UNKNOWN"
             } else {
                 "READY"
             };
+            current.external_storage |= mapping.external_storage;
             current.kind = match (current.kind, mapping.kind) {
                 (_, "MOUNT") | ("MOUNT", _) => "MOUNT",
                 (_, "ALIAS") | ("ALIAS", _) => "ALIAS",
@@ -18027,11 +19251,7 @@ fn list_failed_operations(config_path: &Path, state_dir: &Path) -> AppResult<()>
     let state = read_admin_state(&state_dir.join("node-admin.json"), &canonical, state_dir)?;
     let mut found = false;
     for operation in state.operations.values().filter(|op| {
-        op.action != "update"
-            && !matches!(
-                op.phase.as_str(),
-                "READY" | "REMOVED" | "REMOVED_OFFLINE" | "ABORTED"
-            )
+        op.action != "update" && !matches!(op.phase.as_str(), "READY" | "REMOVED" | "ABORTED")
     }) {
         found = true;
         println!("{}  {}", operation.node_id, operation.endpoint);
@@ -18042,6 +19262,9 @@ fn list_failed_operations(config_path: &Path, state_dir: &Path) -> AppResult<()>
                 .as_deref()
                 .unwrap_or("Operation did not finish; retry its original mnode command.")
         );
+        if operation.phase == "REMOVED_OFFLINE" {
+            println!("  retry remote cleanup: mnode -rm {}", operation.node_id);
+        }
     }
     if let Ok(path) =
         macluster_core::smb_credential_cleanup::GlobalSmbCredentialCleanup::default_path()
@@ -19511,7 +20734,7 @@ fn smb_unmount_script(share: &ShareConfig, force: bool) -> AppResult<String> {
             .map_err(|error| (1, format!("cannot encode SMB unmount request: {error}")))?,
     );
     Ok(format!(
-        "set -eu\nuid=$(/usr/bin/id -u)\n[ \"$uid\" -ne 0 ] || {{ echo 'SMB mounts belong to the logged-in user session' >&2; exit 1; }}\n/bin/launchctl bootout \"gui/$uid/{label}\" >/dev/null 2>&1 || true\nphysical={physical}\nlogical={logical}\nstate={state}\nbacking=$physical\nif [ -f \"$state\" ]; then state_backing=$(/usr/bin/sed -n '4p' \"$state\"); [ -z \"$state_backing\" ] || backing=$state_backing; fi\nif [ \"$backing\" = \"$physical\" ]; then\n  mounts=$(/sbin/mount)\n  if /usr/bin/printf '%s\\n' \"$mounts\" | /usr/bin/grep -F \" on $physical (smbfs,\" >/dev/null; then\n    if [ {try_owner_unmount} = 1 ]; then\n      /usr/bin/perl -e 'alarm 5; exec @ARGV or die $!' /sbin/umount \"$physical\" || true\n    fi\n    mounts=$(/sbin/mount)\n    if /usr/bin/printf '%s\\n' \"$mounts\" | /usr/bin/grep -F \" on $physical (smbfs,\" >/dev/null; then\n      response=$(/usr/bin/printf '%s' {request} | /usr/bin/nc -U /var/run/org.macluster.smb-credential.sock) || {{ echo 'SMB credential helper is unavailable' >&2; exit 1; }}\n    /usr/bin/printf '%s' \"$response\" | /usr/bin/grep -F '\"type\":\"unmounted\"' >/dev/null || {{ /usr/bin/printf 'SMB helper unmount failed: %s\\n' \"$response\" >&2; exit 1; }}\n    fi\n    mounts=$(/sbin/mount)\n    if /usr/bin/printf '%s\\n' \"$mounts\" | /usr/bin/grep -F \" on $physical (smbfs,\" >/dev/null; then echo 'SMB mount remains active after unmount' >&2; exit 1; fi\n  fi\nfi\nexpected_alias=\"$backing\"{alias_suffix}\nresponse=$(/usr/bin/printf '%s' {request} | /usr/bin/nc -U /var/run/org.macluster.smb-credential.sock) || {{ echo 'SMB credential helper is unavailable' >&2; exit 1; }}\n/usr/bin/printf '%s' \"$response\" | /usr/bin/grep -F '\"type\":\"unmounted\"' >/dev/null || {{ /usr/bin/printf 'SMB helper unmount failed: %s\\n' \"$response\" >&2; exit 1; }}\nif [ -L \"$logical\" ]; then actual=$(/usr/bin/readlink \"$logical\"); if [ \"$actual\" = \"$expected_alias\" ]; then /bin/rm -f \"$logical\" 2>/dev/null || true; fi; fi\n/bin/rm -f \"$HOME/Library/Application Support/macluster/smb/{label}.sh\" \"$HOME/Library/Application Support/macluster/smb/{label}.state\" \"$HOME/Library/Application Support/macluster/smb/{label}.nsmb-bridge-disabled\" \"$HOME/Library/LaunchAgents/{label}.plist\"\n",
+        "set -eu\nuid=$(/usr/bin/id -u)\n[ \"$uid\" -ne 0 ] || {{ echo 'SMB mounts belong to the logged-in user session' >&2; exit 1; }}\n/bin/launchctl bootout \"gui/$uid/{label}\" >/dev/null 2>&1 || true\nphysical={physical}\nlogical={logical}\nstate={state}\nbacking=$physical\nif [ -f \"$state\" ]; then state_backing=$(/usr/bin/sed -n '4p' \"$state\"); [ -z \"$state_backing\" ] || backing=$state_backing; fi\nmounts=$(/sbin/mount)\nif [ \"$backing\" = \"$physical\" ] && /usr/bin/printf '%s\\n' \"$mounts\" | /usr/bin/grep -F \" on $physical (smbfs,\" >/dev/null; then\n  if [ {try_owner_unmount} = 1 ]; then\n    /usr/bin/perl -e 'alarm 5; exec @ARGV or die $!' /sbin/umount \"$physical\" || true\n  fi\n  mounts=$(/sbin/mount)\n  if /usr/bin/printf '%s\\n' \"$mounts\" | /usr/bin/grep -F \" on $physical (smbfs,\" >/dev/null; then\n    response=$(/usr/bin/printf '%s' {request} | /usr/bin/nc -U /var/run/org.macluster.smb-credential.sock) || {{ echo 'SMB credential helper is unavailable' >&2; exit 1; }}\n    /usr/bin/printf '%s' \"$response\" | /usr/bin/grep -F '\"type\":\"unmounted\"' >/dev/null || {{ /usr/bin/printf 'SMB helper unmount failed: %s\\n' \"$response\" >&2; exit 1; }}\n  fi\n  mounts=$(/sbin/mount)\n  if /usr/bin/printf '%s\\n' \"$mounts\" | /usr/bin/grep -F \" on $physical (smbfs,\" >/dev/null; then echo 'SMB mount remains active after unmount' >&2; exit 1; fi\nfi\nexpected_alias=\"$backing\"{alias_suffix}\nif response=$(/usr/bin/printf '%s' {request} | /usr/bin/nc -U /var/run/org.macluster.smb-credential.sock) && /usr/bin/printf '%s' \"$response\" | /usr/bin/grep -F '\"type\":\"unmounted\"' >/dev/null; then\n  :\nelse\n  echo 'Warning: SMB credential helper is unavailable; local mount metadata was removed and credential cleanup can be retried later.' >&2\nfi\nif [ -L \"$logical\" ]; then actual=$(/usr/bin/readlink \"$logical\"); if [ \"$actual\" = \"$expected_alias\" ]; then /bin/rm -f \"$logical\" 2>/dev/null || true; fi; fi\n/bin/rm -f \"$HOME/Library/Application Support/macluster/smb/{label}.sh\" \"$HOME/Library/Application Support/macluster/smb/{label}.state\" \"$HOME/Library/Application Support/macluster/smb/{label}.nsmb-bridge-disabled\" \"$HOME/Library/LaunchAgents/{label}.plist\"\n",
         try_owner_unmount = u8::from(!force),
         request = request,
         alias_suffix = alias_suffix,
@@ -21896,6 +23119,7 @@ fn migrate_child_shares(
                     share_uuid: child.share_uuid.clone(),
                     alias: None,
                     allow_existing_contents: false,
+                    profile: nfs_mount_profile_for_transport(server.transport),
                 }
             })
             .collect::<Vec<_>>();
@@ -22668,7 +23892,18 @@ fn prepare_share_mount_request_with_overlay(
     share_uuid: &str,
     allow_existing_contents: bool,
 ) -> Result<Option<ClientMountRequest>, String> {
+    if server.transport == Transport::Storage {
+        return candidate_mount_command_with_overlay(
+            node,
+            server,
+            source_root,
+            mount_root,
+            share_uuid,
+            allow_existing_contents,
+        );
+    }
     let source = format!("{}:{}", server.host, source_root.display());
+    let profile = nfs_mount_profile_for_transport(server.transport);
     let mount_text = mount_root.to_string_lossy();
     match preflight_share_mount_with_overlay(
         node,
@@ -22690,6 +23925,7 @@ fn prepare_share_mount_request_with_overlay(
                     needs_mount: false,
                     force_unmount_existing: false,
                     allow_existing_contents,
+                    profile,
                 }));
             }
             let alias_script = client_share_alias_script(source_root, mount_root);
@@ -22704,6 +23940,7 @@ fn prepare_share_mount_request_with_overlay(
                     needs_mount: false,
                     force_unmount_existing: false,
                     allow_existing_contents,
+                    profile,
                 }));
             }
             if mount_point_permission_error(&String::from_utf8_lossy(&output.stderr)) {
@@ -22716,6 +23953,7 @@ fn prepare_share_mount_request_with_overlay(
                     needs_mount: false,
                     force_unmount_existing: false,
                     allow_existing_contents,
+                    profile,
                 }));
             }
             return Err(command_error("could not create source path alias", &output));
@@ -22742,33 +23980,6 @@ fn prepare_share_mount_request_with_overlay(
             ));
         }
     }
-    match preflight_share_mount_with_overlay(
-        node,
-        server,
-        source_root,
-        mount_root,
-        &BTreeMap::new(),
-        allow_existing_contents,
-    )? {
-        NamedShareMountStatus::NotMounted => {}
-        NamedShareMountStatus::Expected => {
-            return Ok(Some(ClientMountRequest {
-                source,
-                mount_root: mount_root.to_path_buf(),
-                share_uuid: share_uuid.to_owned(),
-                source_alias: (source_root != mount_root).then(|| source_root.to_path_buf()),
-                needs_privileged_mkdir: false,
-                needs_mount: false,
-                force_unmount_existing: false,
-                allow_existing_contents,
-            }));
-        }
-        NamedShareMountStatus::MountedElsewhere(other) => {
-            return Err(format!(
-                "mount point {mount_text} is already mounted from {other}; refusing to mount {source}"
-            ));
-        }
-    }
     Ok(Some(ClientMountRequest {
         source,
         mount_root: mount_root.to_path_buf(),
@@ -22778,6 +23989,7 @@ fn prepare_share_mount_request_with_overlay(
         needs_mount: true,
         force_unmount_existing: false,
         allow_existing_contents,
+        profile,
     }))
 }
 
@@ -22998,6 +24210,7 @@ fn configure_node_nfs_resources_with_claim(
         let mut mount_requests = Vec::new();
         let mut smb_mount_scripts = Vec::new();
         let mut primary_preparation = String::new();
+        let mut named_nfs_mount_jobs = Vec::new();
         if power_setup.is_some()
             && let Some(duplicate) = existing_power_setups.remove(node_id)
         {
@@ -23081,35 +24294,46 @@ fn configure_node_nfs_resources_with_claim(
                 });
                 let allow_existing_contents =
                     claim.is_some() && !has_nested_share && share.source_root == share.mount_root;
-                let request = prepare_share_mount_request_with_overlay(
+                if server.transport != Transport::Storage {
+                    export_entries.push((
+                        server_id.to_owned(),
+                        NfsExportRequest {
+                            root: share.source_root.to_string_lossy().into_owned(),
+                            client_ip: node.host.to_string(),
+                            share_uuid: share.share_uuid.clone(),
+                            node_id: node_id.to_owned(),
+                        },
+                    ));
+                }
+                named_nfs_mount_jobs.push((
+                    share_id.clone(),
+                    server.clone(),
+                    share.source_root.clone(),
+                    share.mount_root.clone(),
+                    share.share_uuid.clone(),
+                    allow_existing_contents,
+                ));
+            }
+        }
+        let prepared_named_mounts = run_bounded_node_jobs(
+            named_nfs_mount_jobs,
+            MAX_HELPER_REFRESH_WORKERS,
+            |(share_id, server, source_root, mount_root, share_uuid, allow_existing_contents)| {
+                prepare_share_mount_request_with_overlay(
                     node,
                     server,
-                    &share.source_root,
-                    &share.mount_root,
-                    &share.share_uuid,
-                    allow_existing_contents,
-                )?;
-                if allow_existing_contents
-                    && request.as_ref().is_some_and(|request| request.needs_mount)
-                {
-                    eprintln!(
-                        "Existing local files under {} are preserved and will be visible again when share '{}' is unmounted.",
-                        share.mount_root.display(),
-                        share_id
-                    );
-                }
-                if let Some(request) = request {
-                    mount_requests.push(request);
-                }
-                export_entries.push((
-                    server_id.to_owned(),
-                    NfsExportRequest {
-                        root: share.source_root.to_string_lossy().into_owned(),
-                        client_ip: node.host.to_string(),
-                        share_uuid: share.share_uuid.clone(),
-                        node_id: node_id.to_owned(),
-                    },
-                ));
+                    source_root,
+                    mount_root,
+                    share_uuid,
+                    *allow_existing_contents,
+                )
+                .map_err(|error| format!("share {share_id}: {error}"))
+            },
+        );
+        for prepared in prepared_named_mounts {
+            let request = prepared?;
+            if let Some(request) = request {
+                mount_requests.push(request);
             }
         }
 
@@ -23225,29 +24449,57 @@ fn configure_node_nfs_resources_with_claim(
                 &config.shared_root,
             )?;
         }
+        let mut named_nfs_verification_jobs = Vec::new();
         for (share_id, share) in &config.shares {
             if share.protocol == StorageProtocol::Smb {
                 continue;
             }
-            let server_id = share.server.as_str();
-            let server = if node_id == server_id {
-                node
+            let server = if node_id == share.server.as_str() {
+                node.clone()
             } else {
-                &config.nodes[server_id]
+                config
+                    .nodes
+                    .get(share.server.as_str())
+                    .ok_or_else(|| format!("NFS server for share {share_id} is missing"))?
+                    .clone()
             };
-            verify_named_share_mount(
-                node,
-                node_id,
-                server_id,
-                &server.host,
-                &share.source_root,
-                &share.mount_root,
-                &share.share_uuid,
-            )
-            .map_err(|(_, error)| format!("share {share_id}: {error}"))?;
-            if node_id != server_id {
-                verify_client_share_alias(node, &share.source_root, &share.mount_root)?;
-            }
+            named_nfs_verification_jobs.push((
+                share_id.clone(),
+                share.clone(),
+                share.server.clone(),
+                server,
+            ));
+        }
+        let verified_named_shares = run_bounded_node_jobs(
+            named_nfs_verification_jobs,
+            MAX_HELPER_REFRESH_WORKERS,
+            |(share_id, share, server_id, server)| {
+                if server.transport == Transport::Storage {
+                    verify_candidate_mount(node, server, &share.source_root, &share.mount_root)
+                } else {
+                    verify_named_share_mount(
+                        node,
+                        node_id,
+                        server_id.as_str(),
+                        &server.host,
+                        &share.source_root,
+                        &share.mount_root,
+                        &share.share_uuid,
+                    )
+                    .map_err(|(_, error)| error)
+                    .and_then(|()| {
+                        if node_id != server_id.as_str() {
+                            verify_client_share_alias(node, &share.source_root, &share.mount_root)
+                        } else {
+                            Ok(())
+                        }
+                    })
+                }
+                .map_err(|error| format!("share {share_id}: {error}"))
+            },
+        );
+        for verified in verified_named_shares {
+            verified?;
         }
         Ok(())
     })();
@@ -24081,6 +25333,110 @@ fn parse_ifconfig_ipv4(text: &str) -> Vec<Ipv4Addr> {
         .collect()
 }
 
+fn idempotent_enrollment_candidate(
+    config_path: &Path,
+    state_dir: &Path,
+    endpoint: &NodeEndpoint,
+    selected_queue: Option<&str>,
+) -> AppResult<Option<(String, NodeConfig, String, String)>> {
+    if state_dir.join("maintenance-session.json").exists()
+        || state_dir.join("maintenance-client.json").exists()
+    {
+        return Ok(None);
+    }
+    let config = read_config(config_path)?;
+    let queue_name = selected_queue.unwrap_or(config.default_queue.as_str());
+    if !config.queues.contains_key(queue_name) {
+        return Err((2, format!("queue '{queue_name}' is not configured")));
+    }
+    let Some((node_id, node)) = config.nodes.iter().find(|(node_id, node)| {
+        config.is_operational_node(node_id) && node.host == endpoint.host.to_string()
+    }) else {
+        return Ok(None);
+    };
+    if !existing_ssh_endpoint_matches(node, endpoint) {
+        return Err((
+            2,
+            format!(
+                "host {} is already registered with a different transport, SSH user, or port; use its configured identity",
+                endpoint.host
+            ),
+        ));
+    }
+    if !config
+        .queues
+        .get(queue_name)
+        .is_some_and(|queue| queue.nodes.iter().any(|member| member == node_id))
+    {
+        return Ok(None);
+    }
+    let state = read_admin_state(&state_dir.join("node-admin.json"), config_path, state_dir)?;
+    if state.operations.values().any(|operation| {
+        operation.node_id == *node_id
+            && !matches!(
+                operation.phase.as_str(),
+                "READY" | "ABORTED" | "REMOVED" | "REMOVED_OFFLINE"
+            )
+    }) {
+        return Ok(None);
+    }
+    Ok(Some((
+        node_id.clone(),
+        node.clone(),
+        state
+            .machine_uuids
+            .get(node_id)
+            .cloned()
+            .unwrap_or_default(),
+        queue_name.to_owned(),
+    )))
+}
+
+fn try_idempotent_enrollment(
+    config_path: &Path,
+    state_dir: &Path,
+    endpoint: &NodeEndpoint,
+    selected_queue: Option<&str>,
+) -> AppResult<bool> {
+    let Some((node_id, node, recorded_uuid, queue_name)) =
+        idempotent_enrollment_candidate(config_path, state_dir, endpoint, selected_queue)?
+    else {
+        return Ok(false);
+    };
+    let machine_uuid = remote_machine_uuid(&node)?;
+    if node
+        .machine_uuid
+        .as_deref()
+        .is_some_and(|expected| !expected.eq_ignore_ascii_case(&machine_uuid))
+        || (!recorded_uuid.is_empty() && !recorded_uuid.eq_ignore_ascii_case(&machine_uuid))
+    {
+        return Err((
+            1,
+            format!(
+                "host {} now reports a different machine UUID; refusing to reuse node {node_id}",
+                endpoint.host
+            ),
+        ));
+    }
+    println!("{node_id} is already enrolled in queue {queue_name}.");
+    Ok(true)
+}
+
+fn discover_remote_macluster_binary(node: &NodeConfig, home: &str) -> Result<String, String> {
+    let local_binary = Path::new(home).join(".local/bin/macluster");
+    let script = format!(
+        "for candidate in {} /opt/homebrew/bin/macluster /usr/local/bin/macluster; do if [ -x \"$candidate\" ]; then printf '%s\\n' \"$candidate\"; exit 0; fi; done\ncandidate=$(command -v macluster 2>/dev/null || true)\nif [ -n \"$candidate\" ] && [ -x \"$candidate\" ]; then printf '%s\\n' \"$candidate\"; exit 0; fi\nexit 1\n",
+        shell_quote(&local_binary.to_string_lossy())
+    );
+    let output = ssh_output(node, &script, None).map_err(|(_, error)| error)?;
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if output.status.success() && safe_absolute_binary_path(&path) {
+        Ok(path)
+    } else {
+        Err("no executable macluster binary was found in the remote account".into())
+    }
+}
+
 fn add_ssh_node(
     config_path: &Path,
     state_dir: &Path,
@@ -24088,6 +25444,11 @@ fn add_ssh_node(
     selected_queue: Option<&str>,
     defer_queue_for_share: bool,
 ) -> AppResult<()> {
+    if !defer_queue_for_share
+        && try_idempotent_enrollment(config_path, state_dir, &endpoint, selected_queue)?
+    {
+        return Ok(());
+    }
     let maintenance = acquire_node_maintenance_scoped(
         config_path,
         state_dir,
@@ -24106,13 +25467,23 @@ fn add_ssh_node(
         })?;
         fs::create_dir_all(state_dir).map_err(io_error)?;
         let config_path = config_path.canonicalize().map_err(io_error)?;
-        let config_source = fs::read_to_string(&config_path).map_err(io_error)?;
-        let config =
+        let mut config_source = fs::read_to_string(&config_path).map_err(io_error)?;
+        let mut config =
             ClusterConfig::parse(&config_source).map_err(|error| (2, error.to_string()))?;
+        let mut state =
+            read_admin_state(&state_dir.join("node-admin.json"), &config_path, state_dir)?;
+        if let Some((repaired_source, repaired_config)) =
+            repair_reapplied_completed_removal(&config_path, &config_source, &config, &state)?
+        {
+            config_source = repaired_source;
+            config = repaired_config;
+        }
         let update_trust =
             ensure_update_trust(state_dir, &config.share_uuid).map_err(|error| (1, error))?;
-        let queue_name = selected_queue.unwrap_or(config.default_queue.as_str());
-        if !config.queues.contains_key(queue_name) {
+        let queue_name = selected_queue
+            .map(str::to_owned)
+            .unwrap_or_else(|| config.default_queue.to_string());
+        if !config.queues.contains_key(&queue_name) {
             return Err((2, format!("queue '{queue_name}' is not configured")));
         }
         let endpoint_text = endpoint.canonical();
@@ -24121,8 +25492,6 @@ fn add_ssh_node(
         let jobs = storage
             .list_jobs(None)
             .map_err(|error| (1, error.to_string()))?;
-        let mut state =
-            read_admin_state(&state_dir.join("node-admin.json"), &config_path, state_dir)?;
         if let Some((existing_id, existing_node)) = config.nodes.iter().find(|(node_id, node)| {
             config.is_operational_node(node_id) && node.host == endpoint.host.to_string()
         }) {
@@ -24191,7 +25560,7 @@ fn add_ssh_node(
             let queue_operation_key = format!("queue:{existing_id}:{queue_name}");
             let is_queue_member = config
                 .queues
-                .get(queue_name)
+                .get(&queue_name)
                 .is_some_and(|queue| queue.nodes.iter().any(|member| member == existing_id));
             let pending_key = combined_pending_key.as_deref().or_else(|| {
                 is_queue_member
@@ -24246,68 +25615,7 @@ fn add_ssh_node(
                 return Ok(());
             }
             if is_queue_member {
-                let facts = read_remote_facts(existing_node)?;
-                if facts.os != "Darwin" {
-                    return Err((2, format!("{} is not macOS", endpoint.host)));
-                }
-                if existing_node
-                    .execution_uid
-                    .is_some_and(|expected| expected != facts.uid)
-                {
-                    return Err((
-                        1,
-                        format!("node {existing_id} execution UID changed; refusing power setup"),
-                    ));
-                }
-                ensure_agent_capabilities(existing_node).map_err(|(_, error)| {
-                    (
-                        1,
-                        format!("cannot refresh node {existing_id} capabilities: {error}"),
-                    )
-                })?;
-                let operation_id = state
-                    .operations
-                    .get(&operation_key)
-                    .map(|operation| operation.id.clone())
-                    .unwrap_or_else(|| Id128::random().to_string());
-                check_remote_idle(existing_node, existing_id, &config_path)?;
-                let handoff = enrollment_controller_epoch(state_dir).map_err(|error| (1, error))?;
-                claim_enrollment_agent(existing_node, existing_id, &config.share_uuid, handoff)
-                    .map_err(|error| (1, error))?;
-                let power_setup = prepare_power_helper_with_trust(
-                    existing_node,
-                    facts.uid,
-                    &facts.arch,
-                    &operation_id,
-                    Some(&update_trust),
-                )
-                .map_err(|error| {
-                    (
-                        1,
-                        format!("cannot prepare power sampler on {existing_id}: {error}"),
-                    )
-                })?;
-                configure_node_nfs_resources(
-                    &config,
-                    existing_id,
-                    existing_node,
-                    &operation_id,
-                    &mut false,
-                    &mut BTreeSet::new(),
-                    power_setup,
-                    BTreeMap::new(),
-                )
-                .map_err(|error| {
-                    (
-                        1,
-                        format!("cannot repair NFS resources on {existing_id}: {error}"),
-                    )
-                })?;
-                println!("Node {existing_id} is already enrolled in queue {queue_name}.");
-                println!(
-                    "NFS mounts, automatic recovery and power sampler verified on {}.",
-                    existing_node.host
-                );
+                println!("{existing_id} is already enrolled in queue {queue_name}.");
                 return Ok(());
             }
             return add_existing_ssh_node_to_queue(
@@ -24316,7 +25624,7 @@ fn add_ssh_node(
                 &config_source,
                 &config,
                 existing_id,
-                queue_name,
+                &queue_name,
                 &machine_uuid,
                 &mut state,
             );
@@ -24358,7 +25666,7 @@ fn add_ssh_node(
         let node_id = if let Some(operation) = operation.as_ref() {
             operation.node_id.clone()
         } else {
-            allocate_node_id(queue_name, &state.reserved_node_ids)?
+            allocate_node_id(&queue_name, &state.reserved_node_ids)?
         };
         state.reserved_node_ids.insert(node_id.clone());
         let id = operation
@@ -24374,40 +25682,45 @@ fn add_ssh_node(
                     format!("SSH setup failed for {}: {error}", endpoint.host),
                 )
             })?;
-        let facts = read_remote_facts(&remote)?;
-        if facts.os != "Darwin" {
-            return Err((2, format!("{} is not macOS", endpoint.host)));
-        }
-        let machine_uuid = remote_machine_uuid(&remote)?;
-        let mut cleanup_probe = remote.clone();
-        cleanup_probe.machine_uuid = Some(machine_uuid.clone());
-        cleanup_probe.execution_uid = Some(facts.uid);
-        match retry_deferred_removal_cleanup(
-            state_dir,
-            &config,
-            &mut state,
-            &cleanup_probe,
-            &machine_uuid,
-        ) {
-            Ok(deferred) if !deferred.is_empty() => {
-                eprintln!(
-                    "Warning: cleanup from an earlier offline removal remains deferred: {}",
-                    deferred.join("; ")
-                );
-            }
-            Ok(_) => {}
-            Err((_, error)) => {
-                eprintln!(
-                    "Warning: cleanup from an earlier offline removal could not be resumed: {error}"
-                );
-            }
-        }
-        let storage_host = &config
+        let storage_host = config
             .nodes
             .get(config.storage_server.as_str())
             .expect("storage server is configured")
-            .host;
-        let client_ip = remote_route_ipv4(&remote, storage_host)?;
+            .host
+            .clone();
+        let (facts, machine_uuid, client_ip) =
+            read_remote_enrollment_facts(&remote, &storage_host)?;
+        if facts.os != "Darwin" {
+            return Err((2, format!("{} is not macOS", endpoint.host)));
+        }
+        let mut cleanup_probe = remote.clone();
+        cleanup_probe.machine_uuid = Some(machine_uuid.clone());
+        cleanup_probe.execution_uid = Some(facts.uid);
+        if deferred_removal_exists_for_machine(&state, &machine_uuid) {
+            match discover_remote_macluster_binary(&cleanup_probe, &facts.home) {
+                Ok(remote_binary) => {
+                    cleanup_probe.remote_binary = remote_binary;
+                    match retry_deferred_removal_cleanup(
+                        state_dir,
+                        &config,
+                        &mut state,
+                        &cleanup_probe,
+                        &machine_uuid,
+                    ) {
+                        Ok(deferred) if !deferred.is_empty() => eprintln!(
+                            "Warning: earlier node cleanup is still pending; node addition will continue."
+                        ),
+                        Ok(_) => {}
+                        Err(_) => eprintln!(
+                            "Warning: earlier node cleanup is still pending; node addition will continue."
+                        ),
+                    }
+                }
+                Err(_) => eprintln!(
+                    "Warning: earlier node cleanup is still pending; node addition will continue."
+                ),
+            }
+        }
         if client_ip != endpoint.host {
             return Err((
                 1,
@@ -24430,19 +25743,36 @@ fn add_ssh_node(
                 ),
             ));
         }
-        for (existing_id, existing_node) in &config.nodes {
-            if !config.is_operational_node(existing_id) {
-                continue;
-            }
-            let identity = remote_machine_uuid(existing_node).map_err(|(_, error)| {
-                (
-                    1,
-                    format!("cannot verify existing node {existing_id} identity: {error}"),
-                )
-            })?;
+        let identity_jobs = config
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, (existing_id, _))| config.is_operational_node(existing_id))
+            .map(|(index, (existing_id, existing_node))| {
+                (index, existing_id.clone(), existing_node.clone())
+            })
+            .collect::<Vec<_>>();
+        let mut identities = run_bounded_node_jobs(
+            identity_jobs,
+            MAX_NODE_PROBE_WORKERS,
+            |(index, existing_id, existing_node)| {
+                let identity =
+                    verify_existing_node_for_enrollment(existing_node, existing_id, &config_path)
+                        .map_err(|(_, error)| {
+                            (
+                                1,
+                                format!("cannot verify existing node {existing_id}: {error}"),
+                            )
+                        });
+                (*index, existing_id.clone(), identity)
+            },
+        );
+        identities.sort_by_key(|(index, _, _)| *index);
+        for (_, existing_id, identity) in identities {
+            let identity = identity?;
             if state
                 .machine_uuids
-                .get(existing_id)
+                .get(&existing_id)
                 .is_some_and(|known| known != &identity)
             {
                 return Err((
@@ -24458,7 +25788,7 @@ fn add_ssh_node(
                     format!("machine {machine_uuid} is already registered as {existing_id}"),
                 ));
             }
-            state.machine_uuids.insert(existing_id.clone(), identity);
+            state.machine_uuids.insert(existing_id, identity);
         }
         let superseded_pending = if operation.is_some() {
             abort_duplicate_pristine_adds(&mut state, &endpoint_text, &node_id, &machine_uuid)
@@ -24534,22 +25864,11 @@ fn add_ssh_node(
             .insert(operation_key.clone(), operation.clone());
         save_admin_state(&state_dir.join("node-admin.json"), &state)?;
 
-        for (existing_id, existing_node) in &config.nodes {
-            if !config.is_operational_node(existing_id) {
-                continue;
-            }
-            check_remote_idle(existing_node, existing_id, &config_path)?;
-        }
-        let (staged_source, staged_config) = stage_current_agents(
-            &config,
-            &config_source,
-            &operation.id,
-            // The candidate node gets its helper together with its mount setup
-            // below. Avoid a separate helper sudo on existing storage nodes.
-            AgentStagePurpose::Share,
-        )?;
-        let config_source = staged_source;
-        let config = staged_config;
+        // The command preflight already validates and refreshes configured
+        // Agents. Re-running the same cluster-wide staging here adds several
+        // SSH round trips to every fresh enrollment without changing config.
+        let config_source = config_source;
+        let config = config;
         let binary = select_local_binary(&facts.arch)?;
         let binary_kb = fs::metadata(&binary)
             .map_err(io_error)?
@@ -24582,11 +25901,69 @@ fn add_ssh_node(
         node_config.execution_uid = Some(facts.uid);
         ensure_remote_binary(&node_config, &binary, &facts.version, &operation.id)?;
         ensure_agent_capabilities(&node_config)?;
+        // SMB credentials are protected by the signed-updater cluster pin.
+        // Provision the unified helper and trust before distributing secrets.
+        let foreign_updater_to_replace =
+            retire_foreign_updater_trust_for_enrollment(&node_config, &update_trust.cluster_id)
+                .map_err(|error| (1, error))?;
+        let existing_power_setups = prepare_power_helpers_for_nodes(
+            &config,
+            &operation.id,
+            state_dir,
+            Some(&machine_uuid),
+            Some(&update_trust),
+        );
+        let power_setup = match prepare_power_helper_with_trust_replacing_foreign(
+            &node_config,
+            facts.uid,
+            &facts.arch,
+            &operation.id,
+            Some(&update_trust),
+            foreign_updater_to_replace.as_deref(),
+        ) {
+            Ok(setup) => setup,
+            Err(error) => {
+                if foreign_updater_to_replace.is_some() {
+                    return Err((
+                        1,
+                        format!(
+                            "cannot transfer {node_id} from its previous updater cluster: {error}"
+                        ),
+                    ));
+                }
+                eprintln!("Power sampler setup for {node_id} was skipped: {error}");
+                None
+            }
+        };
+        let power_setup = match power_setup {
+            Some(setup)
+                if config
+                    .shares
+                    .values()
+                    .any(|share| share.protocol == StorageProtocol::Smb) =>
+            {
+                run_power_helper_migration(
+                    &node_config,
+                    setup,
+                    "install the unified macluster helper and cluster trust",
+                )
+                .map_err(|error| {
+                    (
+                        1,
+                        format!(
+                            "cannot install the unified helper or cluster trust on {node_id}: {error}"
+                        ),
+                    )
+                })?;
+                None
+            }
+            setup => setup,
+        };
         let candidate_source = config_path_candidate(
             &config,
             &config_source,
             &node_id,
-            queue_name,
+            &queue_name,
             !defer_queue_for_share,
             &endpoint,
             &remote_binary,
@@ -24667,38 +26044,6 @@ fn add_ssh_node(
             .insert(operation_key.clone(), operation.clone());
         save_admin_state(&state_dir.join("node-admin.json"), &state)?;
 
-        let foreign_updater_to_replace =
-            retire_foreign_updater_trust_for_enrollment(&node_config, &update_trust.cluster_id)
-                .map_err(|error| (1, error))?;
-        let existing_power_setups = prepare_power_helpers_for_nodes(
-            &config,
-            &operation.id,
-            state_dir,
-            Some(&machine_uuid),
-            Some(&update_trust),
-        );
-        let power_setup = match prepare_power_helper_with_trust_replacing_foreign(
-            &node_config,
-            facts.uid,
-            &facts.arch,
-            &operation.id,
-            Some(&update_trust),
-            foreign_updater_to_replace.as_deref(),
-        ) {
-            Ok(setup) => setup,
-            Err(error) => {
-                if foreign_updater_to_replace.is_some() {
-                    return Err((
-                        1,
-                        format!(
-                            "cannot transfer {node_id} from its previous updater cluster: {error}"
-                        ),
-                    ));
-                }
-                eprintln!("Power sampler setup for {node_id} was skipped: {error}");
-                None
-            }
-        };
         operation.client_setup_attempted = Some(true);
         operation.detail = Some("client NFS resources are being configured".into());
         state
@@ -24832,14 +26177,16 @@ fn add_ssh_node(
         } else {
             println!("Added node {node_id} to queue {queue_name}.");
         }
-        println!("Machine UUID: {machine_uuid}");
-        println!("Remote config: {remote_config}");
-        println!(
-            "NFS recovery is configured: missing managed mounts will be restored automatically after boot or network recovery."
-        );
         Ok(())
     })();
-    finish_node_maintenance(maintenance, result)
+    match result {
+        Ok(()) => {
+            finish_node_maintenance(maintenance, Ok(()))?;
+            println!("Enrollment complete.");
+            Ok(())
+        }
+        Err(error) => finish_node_maintenance(maintenance, Err(error)),
+    }
 }
 
 fn add_existing_ssh_node_to_queue(
@@ -24852,12 +26199,7 @@ fn add_existing_ssh_node_to_queue(
     machine_uuid: &str,
     state: &mut AdminState,
 ) -> AppResult<()> {
-    for (id, node) in &config.nodes {
-        if !config.is_operational_node(id) {
-            continue;
-        }
-        check_remote_idle(node, id, config_path)?;
-    }
+    check_configured_nodes_idle(config, config_path)?;
     let handoff = enrollment_controller_epoch(state_dir).map_err(|error| (1, error))?;
     let node = config
         .nodes
@@ -24994,27 +26336,28 @@ mod tests {
     use super::{
         Action, AdminState, AgentBuildCompatibility, AgentBuildState, AgentStagePurpose, AppResult,
         ClientMountRequest, ClientUnmountRequest, ClusterConfig, ConfigError,
-        MaintenanceClientState, NFS_DAEMON_PATH, NamedShareMountStatus, NodeEndpoint, NodeListRow,
-        NodeNfsMapping, NodeOperation, NodeShareCapacity, NodeStorageInventory, ShareConfig,
-        UmountTarget, UpdateRecovery, abort_duplicate_pristine_adds,
-        acquire_maintenance_client_lock, acquire_node_maintenance, acquire_node_maintenance_with,
-        acquire_node_maintenance_with_confirmation_using, add_node_admin_ssh_pool_args,
-        admin_shell_command, agent_update_completion_summary, agent_update_maintenance_scope,
-        agent_update_recovery_pending, aggregate_nfs_mappings, cached_node_list_state,
-        candidate_admin_script, classify_configured_agents, cleanup_node_from_endpoint,
-        clear_deferred_agent_update, client_mount_admin_request, client_mount_batch_script,
-        client_mount_status_awk_script, client_nfs_cleanup_batch_script, client_nfs_cleanup_plan,
-        client_share_alias_script, config_path_candidate, controller_command_matches,
-        controller_migration_peer_sync_error_is_local_only, controller_migration_target_script,
-        deferred_agent_update_request_current, ensure_controller_recovery_clean,
-        ensure_no_node_maintenance_in_progress, existing_ssh_endpoint_matches,
-        force_pending_smb_share_with, format_node_list, has_committed_config_generation_path,
-        inspect_configured_agent_build, installed_helper_sequence_from_error, list_nodes,
-        local_config_candidate, maintenance_completes_removed_named_share,
-        maintenance_inputs_unchanged, managed_binary_digest, migration_controller_epoch,
-        mount_point_permission_error, named_share_mount_root, named_share_mount_status,
-        named_share_operation_endpoint, named_share_operation_matches, named_share_request_matches,
-        nfs_client_sudoers_content, nfs_client_sudoers_install_script, nfs_exports_read_command,
+        MaintenanceClientState, NFS_DAEMON_PATH, NamedShareMountStatus, NfsMountProfile,
+        NodeEndpoint, NodeListRow, NodeNfsMapping, NodeOperation, NodeShareCapacity,
+        NodeStorageInventory, ShareConfig, UmountTarget, UpdateRecovery,
+        abort_duplicate_pristine_adds, acquire_maintenance_client_lock, acquire_node_maintenance,
+        acquire_node_maintenance_with, acquire_node_maintenance_with_confirmation_using,
+        add_node_admin_ssh_pool_args, admin_shell_command, agent_update_completion_summary,
+        agent_update_maintenance_scope, agent_update_recovery_pending, aggregate_nfs_mappings,
+        cached_node_list_state, candidate_admin_script, classify_configured_agents,
+        cleanup_node_from_endpoint, clear_deferred_agent_update, client_mount_admin_request,
+        client_mount_batch_script, client_mount_status_awk_script, client_nfs_cleanup_batch_script,
+        client_nfs_cleanup_plan, client_share_alias_script, config_path_candidate,
+        controller_command_matches, controller_migration_peer_sync_error_is_local_only,
+        controller_migration_target_script, deferred_agent_update_request_current,
+        ensure_controller_recovery_clean, ensure_no_node_maintenance_in_progress,
+        existing_ssh_endpoint_matches, force_pending_smb_share_with, format_node_list,
+        has_committed_config_generation_path, inspect_configured_agent_build,
+        installed_helper_sequence_from_error, list_nodes, local_config_candidate,
+        maintenance_completes_removed_named_share, maintenance_inputs_unchanged,
+        managed_binary_digest, migration_controller_epoch, mount_point_permission_error,
+        named_share_mount_root, named_share_mount_status, named_share_operation_endpoint,
+        named_share_operation_matches, named_share_request_matches, nfs_client_sudoers_content,
+        nfs_client_sudoers_install_script, nfs_exports_read_command,
         nfs_exports_update_baseline_read_command, nfs_exports_update_script,
         nfs_exports_update_script_for_expected, nfs_mapping, nfs_mount_source,
         node_admin_recovery_pending, node_nfs_mappings, node_ssh_endpoint_reachable,
@@ -25064,6 +26407,56 @@ mod tests {
     fn external_nfs_path_accepts_at_sign_directory_names() {
         assert!(safe_absolute_remote_path("/mnt/@usb/sdb2"));
         assert!(!safe_absolute_remote_path("/mnt/@usb/../sdb2"));
+    }
+
+    #[test]
+    fn external_nfs_provider_never_runs_macos_export_admin() {
+        let mut provider = parse_build_test_config().nodes["login"].clone();
+        provider.host = "provider.invalid".into();
+        provider.transport = Transport::Storage;
+        let request = super::NfsExportRequest {
+            root: "/srv/macluster-storage".into(),
+            client_ip: "192.0.2.10".into(),
+            share_uuid: "00000000-0000-4000-8000-000000000010".into(),
+            node_id: "worker".into(),
+        };
+
+        let (managed, result) =
+            super::ensure_nfs_exports_with_setup(&provider, &[request], "test", None);
+
+        assert_eq!(managed, vec![false]);
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn nfs_admin_purpose_summary_groups_entries_by_client() {
+        let request = |root: &str, client_ip: &str, share_uuid: &str| super::NfsExportRequest {
+            root: root.into(),
+            client_ip: client_ip.into(),
+            share_uuid: share_uuid.into(),
+            node_id: "worker".into(),
+        };
+        let same_client = vec![
+            request("/one", "192.0.2.10", "00000000-0000-4000-8000-000000000001"),
+            request("/two", "192.0.2.10", "00000000-0000-4000-8000-000000000002"),
+            request(
+                "/three",
+                "192.0.2.10",
+                "00000000-0000-4000-8000-000000000003",
+            ),
+        ];
+        assert_eq!(
+            super::nfs_export_purpose_summary(&same_client, "authorize"),
+            "authorize NFS access for 192.0.2.10 (3 entries)"
+        );
+        assert_eq!(
+            super::nfs_export_purpose_summary(&same_client, "remove"),
+            "remove NFS access for 192.0.2.10 (3 entries)"
+        );
+        assert_eq!(
+            super::nfs_export_purpose_summary_for_entries(&same_client, "remove", Some(1)),
+            "remove NFS access for 192.0.2.10 (1 entry)"
+        );
     }
 
     #[test]
@@ -25491,7 +26884,7 @@ exec "$@"
     }
 
     #[test]
-    fn unified_helper_probe_accepts_only_the_expected_launchdaemon() {
+    fn unified_helper_probe_accepts_only_a_running_expected_launchdaemon() {
         let uid = 501;
         let expected_plist = super::power_launch_daemon_plist(uid);
         let plist_sha256 =
@@ -25512,9 +26905,50 @@ exec "$@"
             false
         );
         assert_eq!(
+            super::parse_remote_unified_helper_probe(
+                output.replace("service_ok=0", "service_ok=1").as_bytes(),
+                uid
+            )
+            .unwrap(),
+            false
+        );
+        assert_eq!(
             super::parse_remote_unified_helper_probe(b"MACLUSTER_UNIFIED_HELPER_V1\nunsafe\n", uid)
                 .unwrap(),
             false
+        );
+    }
+
+    #[test]
+    fn a_registered_but_failed_helper_uses_administrator_recovery() {
+        assert_eq!(
+            super::update_capability_action(true, false, false),
+            super::UpdateCapabilityAction::Bootstrap
+        );
+        assert_eq!(
+            super::update_capability_action(true, true, true),
+            super::UpdateCapabilityAction::Ready
+        );
+    }
+
+    #[test]
+    fn automatic_agent_update_defers_helper_bootstrap_instead_of_prompting() {
+        assert_eq!(
+            super::automatic_helper_refresh_defer_reason(super::UpdateCapabilityAction::Bootstrap)
+                .as_deref(),
+            Some(
+                "privileged helper setup requires administrator authorization; automatic helper update deferred"
+            )
+        );
+        assert_eq!(
+            super::automatic_helper_refresh_defer_reason(super::UpdateCapabilityAction::Ready),
+            None
+        );
+        assert_eq!(
+            super::automatic_helper_refresh_defer_reason(
+                super::UpdateCapabilityAction::WaitForRestart
+            ),
+            None
         );
     }
 
@@ -26251,6 +27685,7 @@ exec "$@"
                 needs_mount: true,
                 force_unmount_existing: false,
                 allow_existing_contents: false,
+                profile: NfsMountProfile::Bulk,
             },
             ClientMountRequest {
                 source: "192.0.2.1:/Users/operator/mamba".into(),
@@ -26261,6 +27696,7 @@ exec "$@"
                 needs_mount: true,
                 force_unmount_existing: false,
                 allow_existing_contents: false,
+                profile: NfsMountProfile::LowLatency,
             },
         ];
 
@@ -26271,18 +27707,15 @@ exec "$@"
 
         assert_eq!(command.matches("/usr/bin/sudo").count(), 1);
         assert!(script.contains("install power"));
+        assert!(mounts.contains("mount_nfs_with_export_retry()"));
+        assert!(mounts.contains(crate::nfs_recovery::NFS_BULK_MOUNT_OPTIONS));
+        assert!(mounts.contains("Permission denied"));
         let mkdir = mounts.find("/bin/mkdir -p /Volumes/macluster").unwrap();
         let primary_mount = mounts
-            .find(&format!(
-                "/sbin/mount_nfs -o {} 192.0.2.1:/Users/Shared/primary",
-                crate::nfs_recovery::NFS_MOUNT_OPTIONS
-            ))
+            .find("mount_nfs_with_export_retry 192.0.2.1:/Users/Shared/primary")
             .unwrap();
         let second_mount = mounts
-            .find(&format!(
-                "/sbin/mount_nfs -o {} 192.0.2.1:/Users/operator/mamba",
-                crate::nfs_recovery::NFS_MOUNT_OPTIONS
-            ))
+            .find("mount_nfs_with_export_retry 192.0.2.1:/Users/operator/mamba")
             .unwrap();
         let alias = mounts
             .find("/bin/ln -s \"$target_path\" \"$alias_path\"")
@@ -26291,6 +27724,59 @@ exec "$@"
         assert!(primary_mount < second_mount);
         assert!(second_mount < alias);
         assert!(!mounts.contains("/bin/ls -A /Volumes/macluster"));
+    }
+
+    #[test]
+    fn client_mount_retries_a_transient_export_propagation_permission_error() {
+        let root = test_exports_path();
+        fs::create_dir_all(&root).unwrap();
+        let fake_mount = root.join("mount-nfs");
+        let attempts = root.join("attempts");
+        let counter = shell_quote(&attempts.to_string_lossy());
+        fs::write(
+            &fake_mount,
+            format!(
+                "#!/bin/sh\ncount=0\n[ ! -f {counter} ] || count=$(/bin/cat {counter})\ncount=$((count + 1))\nprintf '%s\\n' \"$count\" > {counter}\nif [ \"$count\" -le 2 ]; then\n  echo 'mount_nfs: can not mount /Users/Shared/macluster: Permission denied' >&2\n  exit 1\nfi\nexit 0\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_mount, fs::Permissions::from_mode(0o755)).unwrap();
+        let request = ClientMountRequest {
+            source: "192.0.2.1:/Users/Shared/macluster".into(),
+            mount_root: PathBuf::from("/Users/Shared/macluster"),
+            share_uuid: "00000000-0000-4000-8000-000000000001".into(),
+            source_alias: None,
+            needs_privileged_mkdir: false,
+            needs_mount: true,
+            force_unmount_existing: false,
+            allow_existing_contents: true,
+            profile: NfsMountProfile::LowLatency,
+        };
+        let script = super::client_mount_batch_script_with_paths(
+            &[request],
+            "/usr/bin/lockf",
+            fake_mount.to_str().unwrap(),
+            "/usr/bin/true",
+            root.join("mount.lock").to_str().unwrap(),
+        )
+        .unwrap();
+
+        let output = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read_to_string(attempts).unwrap(), "3\n");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("Waiting for the new NFS export to become available.")
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -26304,6 +27790,7 @@ exec "$@"
             needs_mount: true,
             force_unmount_existing: true,
             allow_existing_contents: false,
+            profile: NfsMountProfile::LowLatency,
         };
 
         let script = client_mount_batch_script(&[request]).expect("build stale mount recovery");
@@ -26311,10 +27798,7 @@ exec "$@"
             .find("/sbin/umount -f /Users/Shared/macluster")
             .expect("forced detach");
         let mount = script
-            .find(&format!(
-                "/sbin/mount_nfs -o {} 192.0.2.1:/Users/Shared/macluster",
-                crate::nfs_recovery::NFS_MOUNT_OPTIONS
-            ))
+            .find("mount_nfs_with_export_retry 192.0.2.1:/Users/Shared/macluster")
             .expect("replacement mount");
         assert!(detach < mount, "{script}");
         assert!(
@@ -26354,6 +27838,7 @@ exec "$@"
             needs_mount: true,
             force_unmount_existing: false,
             allow_existing_contents: true,
+            profile: NfsMountProfile::LowLatency,
         };
 
         let script = super::persistent_mount_batch_script_with_binary(
@@ -26364,11 +27849,14 @@ exec "$@"
         .expect("build persistent mount setup");
 
         assert!(
-            script.contains("nfs-recovery install") && script.contains("--overlay-existing"),
+            script.contains("nfs-recovery install") && script.contains("overlay 'low-latency'"),
             "persistent recovery must remember explicit overlay consent: {script}"
         );
         assert!(script.contains(
-            "nfs-recovery install '192.0.2.1:/opt/homebrew' '/opt/homebrew' '00000000-0000-4000-8000-000000000001' 501 --overlay-existing"
+            "/usr/local/bin/macluster internal nfs-recovery ensure-route 192.0.2.1:/opt/homebrew"
+        ));
+        assert!(script.contains(
+            "nfs-recovery install '192.0.2.1:/opt/homebrew' '/opt/homebrew' '00000000-0000-4000-8000-000000000001' 501 overlay 'low-latency'"
         ));
     }
 
@@ -26383,6 +27871,7 @@ exec "$@"
             needs_mount: true,
             force_unmount_existing: false,
             allow_existing_contents: true,
+            profile: NfsMountProfile::LowLatency,
         };
         let script = super::persistent_mount_batch_script_with_binary(
             "/usr/local/bin/macluster",
@@ -26447,6 +27936,7 @@ exec "$@"
             needs_mount: true,
             force_unmount_existing: false,
             allow_existing_contents: true,
+            profile: NfsMountProfile::LowLatency,
         };
         let mut script = super::mount_batch_rollback_script(&[request]);
         script = script.replace("/sbin/mount", &fake_mount.to_string_lossy());
@@ -26485,6 +27975,7 @@ exec "$@"
                 needs_mount: false,
                 force_unmount_existing: false,
                 allow_existing_contents: false,
+                profile: NfsMountProfile::LowLatency,
             },
             ClientMountRequest {
                 source: "192.0.2.1:/second".into(),
@@ -26495,6 +27986,7 @@ exec "$@"
                 needs_mount: false,
                 force_unmount_existing: false,
                 allow_existing_contents: false,
+                profile: NfsMountProfile::LowLatency,
             },
         ];
 
@@ -26518,6 +28010,7 @@ exec "$@"
             share_uuid: "00000000-0000-4000-8000-000000000001".into(),
             label: "example".into(),
             allow_existing_contents: false,
+            profile: NfsMountProfile::LowLatency,
         };
         let script = client_nfs_cleanup_batch_script(&[request], &[]);
         assert!(
@@ -26535,6 +28028,7 @@ exec "$@"
                 share_uuid: "primary-uuid".into(),
                 label: "primary".into(),
                 allow_existing_contents: false,
+                profile: NfsMountProfile::LowLatency,
             },
             ClientUnmountRequest {
                 source: "192.0.2.3:/Users/operator/mamba".into(),
@@ -26542,6 +28036,7 @@ exec "$@"
                 share_uuid: "mamba-uuid".into(),
                 label: "mamba".into(),
                 allow_existing_contents: false,
+                profile: NfsMountProfile::LowLatency,
             },
         ];
         let aliases = vec![(
@@ -26580,6 +28075,7 @@ exec "$@"
             share_uuid: "00000000-0000-4000-8000-000000000001".into(),
             label: "data".into(),
             allow_existing_contents: false,
+            profile: NfsMountProfile::LowLatency,
         };
         let normal =
             super::client_nfs_cleanup_batch_script_with_force(&[request.clone()], &[], false);
@@ -27723,6 +29219,7 @@ execution_uid = 501
                 share_uuid: "00000000-0000-4000-8000-000000000001".into(),
                 label: "primary".into(),
                 allow_existing_contents: false,
+                profile: NfsMountProfile::LowLatency,
             },
             super::ClientUnmountRequest {
                 source: "192.0.2.1:/tools".into(),
@@ -27730,6 +29227,7 @@ execution_uid = 501
                 share_uuid: "00000000-0000-4000-8000-000000000002".into(),
                 label: "tools".into(),
                 allow_existing_contents: true,
+                profile: NfsMountProfile::LowLatency,
             },
         ];
         let script = super::client_nfs_recovery_version_probe_script(&mounts).unwrap();
@@ -27760,6 +29258,7 @@ execution_uid = 501
                 share_uuid: "00000000-0000-4000-8000-000000000001".into(),
                 label: "primary".into(),
                 allow_existing_contents: false,
+                profile: NfsMountProfile::LowLatency,
             },
             super::ClientUnmountRequest {
                 source: "192.0.2.1:/tools".into(),
@@ -27767,6 +29266,7 @@ execution_uid = 501
                 share_uuid: "00000000-0000-4000-8000-000000000002".into(),
                 label: "tools".into(),
                 allow_existing_contents: true,
+                profile: NfsMountProfile::LowLatency,
             },
         ];
 
@@ -28105,7 +29605,7 @@ execution_uid = 501
     }
 
     #[test]
-    fn smb_mapping_health_ignores_non_compute_login_clients() {
+    fn external_smb_configuration_is_visible_without_a_login_client_mount_report() {
         let mut config = parse_build_test_config();
         for queue in config.queues.values_mut() {
             queue.nodes.retain(|node| node.as_str() != "login");
@@ -28154,7 +29654,11 @@ execution_uid = 501
         assert!(
             node_nfs_mappings(&config, "login", None)
                 .iter()
-                .all(|mapping| mapping.protocol != StorageProtocol::Smb)
+                .any(|mapping| {
+                    mapping.protocol == StorageProtocol::Smb
+                        && mapping.name == "project"
+                        && mapping.external_storage
+                })
         );
         assert_eq!(
             node_nfs_mappings(&config, "arm-a", Some(&health))
@@ -28163,6 +29667,43 @@ execution_uid = 501
                 .map(|mapping| mapping.state),
             Some("READY")
         );
+    }
+
+    #[test]
+    fn node_removal_never_inspects_external_storage_exports() {
+        let mut config = parse_build_test_config();
+        config.nodes.insert(
+            "nas".into(),
+            NodeConfig {
+                host: "192.0.2.20".into(),
+                transport: Transport::Storage,
+                remote_binary: String::new(),
+                ssh_user: None,
+                ssh_port: None,
+                ssh_identity_file: None,
+                remote_config: None,
+                machine_uuid: None,
+                execution_uid: None,
+            },
+        );
+        config.shares.insert(
+            "nas-data".into(),
+            ShareConfig {
+                protocol: StorageProtocol::Nfs,
+                server: NodeId::new("nas").unwrap(),
+                source_root: "/data".into(),
+                mount_root: "/Volumes/nas-data".into(),
+                share_uuid: "00000000-0000-4000-8000-000000000020".into(),
+                smb_user: None,
+                allow_existing_contents: false,
+            },
+        );
+
+        let plan = super::removal_nfs_export_cleanup_plan(&config, "arm-a");
+        assert!(!plan.contains_key("nas"));
+        assert!(plan.values().flatten().all(|(_, request)| {
+            request.node_id == "arm-a" && config.nodes.get(&request.node_id).is_some()
+        }));
     }
 
     #[test]
@@ -28175,6 +29716,7 @@ execution_uid = 501
             Path::new("/Users/Shared/macluster"),
             StorageProtocol::Nfs,
             "READY",
+            false,
         );
         let stale = nfs_mapping(
             "worker",
@@ -28184,6 +29726,7 @@ execution_uid = 501
             Path::new("/Users/Shared/macluster"),
             StorageProtocol::Nfs,
             "UNKNOWN",
+            false,
         );
         let row = |id: &str, mapping: NodeNfsMapping| NodeListRow {
             columns: [
@@ -28205,6 +29748,47 @@ execution_uid = 501
             mappings[0].state, "READY",
             "the storage provider's authenticated health must not be overridden by a stale client"
         );
+    }
+
+    #[test]
+    fn external_storage_mapping_stays_ready_while_one_client_is_pending() {
+        let ready = nfs_mapping(
+            "login",
+            "nas-data",
+            "nas",
+            Path::new("/data"),
+            Path::new("/Volumes/data"),
+            StorageProtocol::Smb,
+            "READY",
+            true,
+        );
+        let pending = nfs_mapping(
+            "worker",
+            "nas-data",
+            "nas",
+            Path::new("/data"),
+            Path::new("/Volumes/data"),
+            StorageProtocol::Smb,
+            "PENDING",
+            true,
+        );
+        let row = |id: &str, mapping: NodeNfsMapping| NodeListRow {
+            columns: [
+                id.into(),
+                "192.0.2.1".into(),
+                "-".into(),
+                "22".into(),
+                "-".into(),
+                "-".into(),
+                "READY".into(),
+            ],
+            mappings: vec![mapping],
+            storage: NodeStorageInventory::default(),
+        };
+
+        let mappings = aggregate_nfs_mappings(&[row("login", ready), row("worker", pending)]);
+        assert_eq!(mappings.len(), 1);
+        assert_eq!(mappings[0].state, "READY");
     }
 
     #[test]
@@ -28323,6 +29907,7 @@ execution_uid = 501
             protocol,
             state: "READY",
             kind: "MOUNT",
+            external_storage: false,
             source_node: "login".into(),
             source_uri: format!("{protocol}://login/{name}"),
             target: format!("/mnt/{name}"),
@@ -28384,6 +29969,7 @@ execution_uid = 501
             protocol: StorageProtocol::Nfs,
             state,
             kind: "MOUNT",
+            external_storage: false,
             source_node: "login".into(),
             source_uri: format!("nfs://login/{name}"),
             target: format!("/mnt/{name}"),
@@ -28496,6 +30082,7 @@ execution_uid = 501
                 protocol: StorageProtocol::Nfs,
                 state: "READY",
                 kind: "LOCAL",
+                external_storage: false,
                 source_node: "login-01".into(),
                 source_uri: "nfs://login-01/Users/Shared/macluster".into(),
                 target: "/Users/Shared/macluster".into(),
@@ -29159,6 +30746,41 @@ execution_uid = 501
             super::compatible_agent_config(&source).unwrap()
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fresh_enrollment_atomic_commit_rejects_a_config_created_after_preflight() {
+        let (root, path, node, source) = enrollment_config_fixture();
+        fs::remove_file(&path).unwrap();
+        let raced = "# another process created this config\n";
+        fs::write(&path, raced).unwrap();
+        let expected = ClusterConfig::parse(&source).unwrap();
+
+        let result = super::sync_one_remote_config(
+            &node,
+            path.to_str().unwrap(),
+            &source,
+            &expected,
+            "fresh-race",
+            &root,
+            None,
+            Some("absent"),
+        );
+
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), raced);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remote_config_snapshot_parser_preserves_exact_file_bytes() {
+        let snapshot = super::parse_remote_config_snapshot(
+            b"CURRENT_STATE=file\nCURRENT_BYTES=8\ncurrent\nBACKUP_STATE=file\nBACKUP_BYTES=6\nbackup",
+        )
+        .unwrap();
+
+        assert_eq!(snapshot.current.as_deref(), Some(b"current\n".as_slice()));
+        assert_eq!(snapshot.backup.as_deref(), Some(b"backup".as_slice()));
     }
 
     #[test]
@@ -31232,6 +32854,63 @@ execution_uid = 501
     }
 
     #[test]
+    fn orphaned_ready_maintenance_is_recoverable_only_before_apply() {
+        let scope =
+            macluster_protocol::control::MaintenanceScope::Nodes(vec!["worker".parse().unwrap()]);
+        let operation_id = Id128::random();
+        let mut status = macluster_protocol::control::MaintenanceStatus {
+            ticket: macluster_protocol::control::MaintenanceTicket {
+                operation_id,
+                token: Id128::random(),
+                generation: 1,
+            },
+            scope: scope.clone(),
+            phase: macluster_protocol::control::MaintenancePhase::Ready,
+            blockers: Vec::new(),
+        };
+        let saved = super::MaintenanceClientState {
+            version: 1,
+            binding_digest: "binding".into(),
+            operation: "mnode --remove".into(),
+            scope: scope.clone(),
+            operation_id,
+            initial_config_digest: Some("config".into()),
+            initial_journal_digest: Some("journal".into()),
+            candidate_config_digest: None,
+            candidate_journal_digest: None,
+        };
+
+        assert!(super::saved_maintenance_matches_active(
+            &saved,
+            "binding",
+            "mnode --remove",
+            &scope,
+            &status,
+        ));
+        assert!(super::orphaned_maintenance_can_be_aborted(&status));
+        status.phase = macluster_protocol::control::MaintenancePhase::Draining;
+        assert!(super::orphaned_maintenance_can_be_aborted(&status));
+        status.phase = macluster_protocol::control::MaintenancePhase::Applying;
+        assert!(!super::orphaned_maintenance_can_be_aborted(&status));
+        assert!(!super::saved_maintenance_matches_active(
+            &saved,
+            "binding",
+            "mnode --remove",
+            &scope,
+            &macluster_protocol::control::MaintenanceStatus {
+                ticket: macluster_protocol::control::MaintenanceTicket {
+                    operation_id: Id128::random(),
+                    token: Id128::random(),
+                    generation: 2,
+                },
+                scope: scope.clone(),
+                phase: macluster_protocol::control::MaintenancePhase::Ready,
+                blockers: Vec::new(),
+            },
+        ));
+    }
+
+    #[test]
     fn controller_migration_target_must_expose_the_primary_share_marker() {
         let root =
             std::env::temp_dir().join(format!("macluster-migration-marker-{}", Id128::random()));
@@ -32021,6 +33700,496 @@ execution_uid = 501
     }
 
     #[test]
+    fn agent_update_rebase_accepts_only_execution_field_changes() {
+        let previous = parse_build_test_config();
+        let mut current = previous.clone();
+        let worker = current.nodes.get_mut("arm-a").unwrap();
+        worker.remote_binary = "/Users/operator/.local/share/macluster/agent".into();
+        worker.machine_uuid = Some("00000000-0000-4000-8000-000000000010".into());
+        worker.execution_uid = Some(502);
+        assert!(super::only_agent_update_fields_changed(&previous, &current));
+
+        current.queues.get_mut("compute").unwrap().nodes.pop();
+        assert!(!super::only_agent_update_fields_changed(
+            &previous, &current
+        ));
+    }
+
+    #[test]
+    fn completed_agent_update_allows_removal_to_resume() {
+        let root = test_exports_path();
+        fs::create_dir_all(&root).unwrap();
+        let config_path = root.join("config.toml");
+        let previous_source = r#"[cluster]
+name="test"
+default_queue="compute"
+login_node="login"
+shared_root="/tmp/macluster-shared"
+share_uuid="00000000-0000-4000-8000-000000000001"
+storage_server="login"
+protocol_version=1
+[queues.compute]
+nodes=["login","worker"]
+scheduler="fifo"
+[nodes.login]
+host="127.0.0.1"
+transport="local"
+remote_binary="/usr/local/bin/macluster"
+machine_uuid="01234567-89ab-cdef-0123-456789abcdef"
+execution_uid=501
+[nodes.worker]
+host="192.0.2.10"
+transport="ssh"
+remote_binary="/usr/local/bin/macluster"
+ssh_user="operator"
+ssh_port=22
+"#;
+        let previous = ClusterConfig::parse(previous_source).unwrap();
+        let previous_digest = sha256_hex(previous_source.as_bytes()).unwrap();
+        let mut current = previous.clone();
+        current.nodes.get_mut("worker").unwrap().remote_binary =
+            "/Users/operator/.local/share/macluster/agent".into();
+        let current_digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        fs::write(
+            root.join("config.toml.macluster-update.bak"),
+            previous_source,
+        )
+        .unwrap();
+        let state = AdminState {
+            version: 1,
+            config_path: config_path.to_string_lossy().into_owned(),
+            state_dir: root.to_string_lossy().into_owned(),
+            reserved_node_ids: BTreeSet::new(),
+            machine_uuids: BTreeMap::new(),
+            operations: BTreeMap::from([(
+                "update:all".into(),
+                NodeOperation {
+                    id: "update-operation".into(),
+                    action: "update".into(),
+                    connection_endpoint: None,
+                    remote_config_path: None,
+                    node_id: "all".into(),
+                    endpoint: "all".into(),
+                    machine_uuid: None,
+                    phase: "READY".into(),
+                    old_config_sha256: Some(previous_digest),
+                    candidate_config_sha256: Some(current_digest.into()),
+                    managed_export: false,
+                    managed_shares: BTreeSet::new(),
+                    client_setup_attempted: None,
+                    detail: None,
+                },
+            )]),
+        };
+
+        assert_eq!(
+            super::completed_config_change_allows_removal(
+                &config_path,
+                previous_source,
+                &current,
+                current_digest,
+                &state,
+                "worker",
+            )
+            .unwrap()
+            .as_deref(),
+            Some("update-operation")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn completed_node_enrollment_allows_removal_to_resume() {
+        let root = test_exports_path();
+        fs::create_dir_all(&root).unwrap();
+        let config_path = root.join("config.toml");
+        let previous_source = r#"[cluster]
+name="test"
+default_queue="compute"
+login_node="login"
+shared_root="/tmp/macluster-shared"
+share_uuid="00000000-0000-4000-8000-000000000001"
+storage_server="login"
+protocol_version=1
+[queues.compute]
+nodes=["login"]
+scheduler="fifo"
+[nodes.login]
+host="127.0.0.1"
+transport="local"
+remote_binary="/usr/local/bin/macluster"
+machine_uuid="01234567-89ab-cdef-0123-456789abcdef"
+execution_uid=501
+"#;
+        let current_source = r#"[cluster]
+name="test"
+default_queue="compute"
+login_node="login"
+shared_root="/tmp/macluster-shared"
+share_uuid="00000000-0000-4000-8000-000000000001"
+storage_server="login"
+protocol_version=1
+[queues.compute]
+nodes=["login","worker"]
+scheduler="fifo"
+[nodes.login]
+host="127.0.0.1"
+transport="local"
+remote_binary="/Users/operator/.local/share/macluster/agent"
+machine_uuid="01234567-89ab-cdef-0123-456789abcdef"
+execution_uid=501
+[nodes.worker]
+host="192.0.2.10"
+transport="ssh"
+remote_binary="/Users/operator/.local/share/macluster/worker"
+ssh_user="operator"
+ssh_port=22
+"#;
+        let current = ClusterConfig::parse(current_source).unwrap();
+        let previous_digest = sha256_hex(previous_source.as_bytes()).unwrap();
+        let current_digest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        fs::write(root.join("config.toml.macluster-add.bak"), previous_source).unwrap();
+        let state = AdminState {
+            version: 1,
+            config_path: config_path.to_string_lossy().into_owned(),
+            state_dir: root.to_string_lossy().into_owned(),
+            reserved_node_ids: BTreeSet::new(),
+            machine_uuids: BTreeMap::new(),
+            operations: BTreeMap::from([(
+                "add:worker".into(),
+                NodeOperation {
+                    id: "add-operation".into(),
+                    action: "add".into(),
+                    connection_endpoint: None,
+                    remote_config_path: None,
+                    node_id: "worker".into(),
+                    endpoint: "operator@192.0.2.10:22".into(),
+                    machine_uuid: None,
+                    phase: "READY".into(),
+                    old_config_sha256: Some(previous_digest),
+                    candidate_config_sha256: Some(current_digest.into()),
+                    managed_export: false,
+                    managed_shares: BTreeSet::new(),
+                    client_setup_attempted: None,
+                    detail: None,
+                },
+            )]),
+        };
+
+        assert_eq!(
+            super::completed_config_change_allows_removal(
+                &config_path,
+                current_source,
+                &current,
+                current_digest,
+                &state,
+                "worker",
+            )
+            .unwrap()
+            .as_deref(),
+            Some("add-operation")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_pre_removal_config_is_not_treated_as_a_live_node() {
+        let root = test_exports_path();
+        fs::create_dir_all(&root).unwrap();
+        let config_path = root.join("config.toml");
+        let source = r#"[cluster]
+name="test"
+default_queue="compute"
+login_node="login"
+shared_root="/tmp/macluster-shared"
+share_uuid="00000000-0000-4000-8000-000000000001"
+storage_server="login"
+protocol_version=1
+[queues.compute]
+nodes=["login","worker"]
+scheduler="fifo"
+[nodes.login]
+host="192.0.2.1"
+transport="local"
+remote_binary="/usr/local/bin/macluster"
+machine_uuid="01234567-89ab-cdef-0123-456789abcdef"
+execution_uid=501
+[nodes.worker]
+host="192.0.2.10"
+transport="ssh"
+remote_binary="/Users/operator/.local/share/macluster/worker"
+ssh_user="operator"
+ssh_port=22
+"#;
+        let config = ClusterConfig::parse(source).unwrap();
+        let digest = sha256_hex(source.as_bytes()).unwrap();
+        fs::write(&config_path, source).unwrap();
+        fs::write(
+            root.join("config.toml.macluster-remove-operation.bak"),
+            source,
+        )
+        .unwrap();
+        let state = AdminState {
+            version: 1,
+            config_path: config_path.to_string_lossy().into_owned(),
+            state_dir: root.to_string_lossy().into_owned(),
+            reserved_node_ids: BTreeSet::new(),
+            machine_uuids: BTreeMap::new(),
+            operations: BTreeMap::from([(
+                "remove:worker".into(),
+                NodeOperation {
+                    id: "remove-operation".into(),
+                    action: "remove".into(),
+                    connection_endpoint: None,
+                    remote_config_path: None,
+                    node_id: "worker".into(),
+                    endpoint: "operator@192.0.2.10:22".into(),
+                    machine_uuid: None,
+                    phase: "REMOVED_OFFLINE".into(),
+                    old_config_sha256: Some(digest),
+                    candidate_config_sha256: Some(
+                        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".into(),
+                    ),
+                    managed_export: false,
+                    managed_shares: BTreeSet::new(),
+                    client_setup_attempted: None,
+                    detail: None,
+                },
+            )]),
+        };
+
+        let (repaired_source, repaired_config) =
+            super::repair_reapplied_completed_removal(&config_path, source, &config, &state)
+                .unwrap()
+                .expect("the completed removal must take precedence");
+        assert!(!repaired_config.nodes.contains_key("worker"));
+        assert!(
+            repaired_config
+                .queues
+                .values()
+                .all(|queue| queue.nodes.iter().all(|node| node.as_str() != "worker"))
+        );
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), repaired_source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn removal_recovery_uses_the_operation_backup_when_the_journal_digest_changed() {
+        let root = test_exports_path();
+        fs::create_dir_all(&root).unwrap();
+        let config_path = root.join("config.toml");
+        let source = r#"[cluster]
+name="test"
+default_queue="compute"
+login_node="login"
+shared_root="/tmp/macluster-shared"
+share_uuid="00000000-0000-4000-8000-000000000001"
+storage_server="login"
+protocol_version=1
+[queues.compute]
+nodes=["login","worker"]
+scheduler="fifo"
+[nodes.login]
+host="192.0.2.1"
+transport="local"
+remote_binary="/usr/local/bin/macluster"
+machine_uuid="01234567-89ab-cdef-0123-456789abcdef"
+execution_uid=501
+[nodes.worker]
+host="192.0.2.10"
+transport="ssh"
+remote_binary="/Users/operator/.local/bin/macluster"
+ssh_user="operator"
+ssh_port=22
+machine_uuid="00000000-0000-4000-8000-000000000010"
+execution_uid=501
+"#;
+        let operation_id = "11111111-1111-4111-8111-111111111111";
+        fs::write(&config_path, source).unwrap();
+        fs::write(
+            root.join(format!("config.toml.macluster-{operation_id}.bak")),
+            source,
+        )
+        .unwrap();
+
+        let backup = super::read_config_backup_for_operation(&config_path, operation_id)
+            .unwrap()
+            .expect("operation backup");
+        assert!(backup.nodes.contains_key("worker"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn removal_recovers_when_detached_config_is_reverted_to_its_backup() {
+        let root = test_exports_path();
+        fs::create_dir_all(&root).unwrap();
+        let config_path = root.join("config.toml");
+        let source = r#"[cluster]
+name="test"
+default_queue="compute"
+login_node="login"
+shared_root="/tmp/macluster-shared"
+share_uuid="00000000-0000-4000-8000-000000000001"
+storage_server="login"
+protocol_version=1
+[queues.compute]
+nodes=["login","worker"]
+scheduler="fifo"
+[nodes.login]
+host="192.0.2.1"
+transport="local"
+remote_binary="/usr/local/bin/macluster"
+machine_uuid="01234567-89ab-cdef-0123-456789abcdef"
+execution_uid=501
+[nodes.worker]
+host="192.0.2.10"
+transport="ssh"
+remote_binary="/Users/operator/.local/share/macluster/worker"
+ssh_user="operator"
+ssh_port=22
+"#;
+        let config = ClusterConfig::parse(source).unwrap();
+        let current_digest = sha256_hex(source.as_bytes()).unwrap();
+        fs::write(&config_path, source).unwrap();
+        fs::write(
+            root.join("config.toml.macluster-remove-operation.bak"),
+            source,
+        )
+        .unwrap();
+        let operation = NodeOperation {
+            id: "remove-operation".into(),
+            action: "remove".into(),
+            connection_endpoint: None,
+            remote_config_path: None,
+            node_id: "worker".into(),
+            endpoint: "operator@192.0.2.10:22".into(),
+            machine_uuid: None,
+            phase: "REMOVAL_PENDING".into(),
+            old_config_sha256: Some(
+                "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".into(),
+            ),
+            candidate_config_sha256: Some(
+                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into(),
+            ),
+            managed_export: false,
+            managed_shares: BTreeSet::new(),
+            client_setup_attempted: None,
+            detail: None,
+        };
+
+        assert!(
+            super::removal_operation_backup_matches_current(
+                &config_path,
+                &operation,
+                &config,
+                &current_digest,
+            )
+            .unwrap()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn completed_reenrollment_takes_precedence_over_an_older_removal() {
+        let root = test_exports_path();
+        fs::create_dir_all(&root).unwrap();
+        let config_path = root.join("config.toml");
+        let source = r#"[cluster]
+name="test"
+default_queue="compute"
+login_node="login"
+shared_root="/tmp/macluster-shared"
+share_uuid="00000000-0000-4000-8000-000000000001"
+storage_server="login"
+protocol_version=1
+[queues.compute]
+nodes=["login","worker"]
+scheduler="fifo"
+[nodes.login]
+host="192.0.2.1"
+transport="local"
+remote_binary="/usr/local/bin/macluster"
+machine_uuid="01234567-89ab-cdef-0123-456789abcdef"
+execution_uid=501
+[nodes.worker]
+host="192.0.2.10"
+transport="ssh"
+remote_binary="/Users/operator/.local/share/macluster/worker"
+ssh_user="operator"
+ssh_port=22
+"#;
+        let config = ClusterConfig::parse(source).unwrap();
+        let digest = sha256_hex(source.as_bytes()).unwrap();
+        fs::write(&config_path, source).unwrap();
+        fs::write(
+            root.join("config.toml.macluster-remove-operation.bak"),
+            source,
+        )
+        .unwrap();
+        let state = AdminState {
+            version: 1,
+            config_path: config_path.to_string_lossy().into_owned(),
+            state_dir: root.to_string_lossy().into_owned(),
+            reserved_node_ids: BTreeSet::new(),
+            machine_uuids: BTreeMap::new(),
+            operations: BTreeMap::from([
+                (
+                    "remove:worker".into(),
+                    NodeOperation {
+                        id: "remove-operation".into(),
+                        action: "remove".into(),
+                        connection_endpoint: None,
+                        remote_config_path: None,
+                        node_id: "worker".into(),
+                        endpoint: "operator@192.0.2.10:22".into(),
+                        machine_uuid: None,
+                        phase: "REMOVED_OFFLINE".into(),
+                        old_config_sha256: Some(digest.clone()),
+                        candidate_config_sha256: Some(
+                            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                                .into(),
+                        ),
+                        managed_export: false,
+                        managed_shares: BTreeSet::new(),
+                        client_setup_attempted: None,
+                        detail: None,
+                    },
+                ),
+                (
+                    "add:worker".into(),
+                    NodeOperation {
+                        id: "add-operation".into(),
+                        action: "add".into(),
+                        connection_endpoint: None,
+                        remote_config_path: None,
+                        node_id: "worker".into(),
+                        endpoint: "operator@192.0.2.10:22".into(),
+                        machine_uuid: None,
+                        phase: "READY".into(),
+                        old_config_sha256: Some(
+                            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                                .into(),
+                        ),
+                        candidate_config_sha256: Some(digest),
+                        managed_export: false,
+                        managed_shares: BTreeSet::new(),
+                        client_setup_attempted: None,
+                        detail: None,
+                    },
+                ),
+            ]),
+        };
+
+        assert!(
+            super::repair_reapplied_completed_removal(&config_path, source, &config, &state)
+                .unwrap()
+                .is_none(),
+            "an explicit completed enrollment must remain active"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn removal_identity_must_match_both_config_and_journal() {
         let mut node = NodeEndpoint::parse("operator@192.0.2.20")
             .unwrap()
@@ -32043,6 +34212,156 @@ execution_uid = 501
         assert!(
             super::validate_removal_identity("worker", &node, Some(different), expected).is_err()
         );
+    }
+
+    #[test]
+    fn removal_status_transport_timeout_allows_deferred_cleanup() {
+        assert!(super::node_removal_status_unavailable(
+            "cannot verify remote execution state for worker: node transport timed out"
+        ));
+        assert!(super::node_removal_status_unavailable(
+            "cannot verify remote execution state for worker: node transport error: Connection reset by peer"
+        ));
+    }
+
+    #[test]
+    fn removal_verification_retries_one_transient_transport_error() {
+        let mut attempts = 0;
+        let result = super::retry_removal_verification(|| {
+            attempts += 1;
+            if attempts == 1 {
+                Err((
+                    1,
+                    "cannot verify remote execution state for worker: node transport timed out"
+                        .into(),
+                ))
+            } else {
+                Ok("idle")
+            }
+        });
+        assert_eq!(result.unwrap(), "idle");
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn removal_verification_does_not_retry_an_active_job() {
+        let mut attempts = 0;
+        let result: AppResult<()> = super::retry_removal_verification(|| {
+            attempts += 1;
+            Err((
+                1,
+                "cannot remove worker; remote execution state is Running".into(),
+            ))
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn removal_agent_state_fallback_accepts_idle_and_terminal_records() {
+        assert_eq!(
+            super::parse_removal_agent_state(br#"{"active":null}"#),
+            super::RemovalAgentStateProbeOutcome::Idle
+        );
+        assert_eq!(
+            super::parse_removal_agent_state(
+                br#"{"active":{"phase":"IDLE","terminal_state":"COMPLETED","log_sync_pending":false}}"#
+            ),
+            super::RemovalAgentStateProbeOutcome::Idle
+        );
+        assert!(matches!(
+            super::parse_removal_agent_state(
+                br#"{"active":{"phase":"RUNNING","terminal_state":null,"log_sync_pending":false}}"#
+            ),
+            super::RemovalAgentStateProbeOutcome::Busy(_)
+        ));
+        assert!(matches!(
+            super::parse_removal_agent_state(
+                br#"{"active":{"phase":"IDLE","terminal_state":"COMPLETED","log_sync_pending":true}}"#
+            ),
+            super::RemovalAgentStateProbeOutcome::Busy(_)
+        ));
+    }
+
+    #[test]
+    fn confirmed_busy_agent_state_is_not_downgraded_by_status_timeout() {
+        let outcome = super::resolve_removal_idle_check(
+            "worker",
+            super::RemovalAgentStateProbeOutcome::Busy("Agent is not idle (Running)".into()),
+            || {
+                Err((
+                    1,
+                    "cannot verify remote execution state for worker: node transport timed out"
+                        .into(),
+                ))
+            },
+        );
+        assert!(matches!(
+            outcome,
+            super::RemovalIdleCheckOutcome::ConfirmedBusy(_)
+        ));
+
+        let unavailable = super::resolve_removal_idle_check(
+            "worker",
+            super::RemovalAgentStateProbeOutcome::Unavailable("ssh timed out".into()),
+            || {
+                Err((
+                    1,
+                    "cannot verify remote execution state for worker: node transport timed out"
+                        .into(),
+                ))
+            },
+        );
+        assert!(matches!(
+            unavailable,
+            super::RemovalIdleCheckOutcome::Unavailable(_)
+        ));
+    }
+
+    #[test]
+    fn deferred_removal_lookup_ignores_machines_without_offline_removals() {
+        let mut state = AdminState {
+            version: 1,
+            config_path: "/tmp/config.toml".into(),
+            state_dir: "/tmp/state".into(),
+            reserved_node_ids: BTreeSet::new(),
+            machine_uuids: BTreeMap::new(),
+            operations: BTreeMap::new(),
+        };
+        let uuid = "01234567-89ab-cdef-0123-456789abcdef";
+        assert!(!super::deferred_removal_exists_for_machine(&state, uuid));
+        state.operations.insert(
+            "remove:worker".into(),
+            NodeOperation {
+                id: Id128::random().to_string(),
+                action: "remove".into(),
+                connection_endpoint: None,
+                remote_config_path: None,
+                node_id: "worker".into(),
+                endpoint: "operator@192.0.2.10:22".into(),
+                machine_uuid: Some(uuid.into()),
+                phase: "REMOVED_OFFLINE".into(),
+                old_config_sha256: None,
+                candidate_config_sha256: None,
+                managed_export: false,
+                managed_shares: BTreeSet::new(),
+                client_setup_attempted: None,
+                detail: None,
+            },
+        );
+        assert!(super::deferred_removal_exists_for_machine(&state, uuid));
+        state.operations.get_mut("remove:worker").unwrap().phase = "REMOVED".into();
+        assert!(!super::deferred_removal_exists_for_machine(&state, uuid));
+    }
+
+    #[test]
+    fn removal_status_active_job_or_log_sync_still_blocks() {
+        assert!(!super::node_removal_status_unavailable(
+            "cannot remove worker; remote execution state is Running"
+        ));
+        assert!(!super::node_removal_status_unavailable(
+            "cannot remove worker; remote job logs are still pending synchronization"
+        ));
     }
 
     #[test]
@@ -32203,7 +34522,8 @@ execution_uid = 501
             cleanup
                 .exports
                 .values()
-                .any(|entry| entry.client_node_id == "worker")
+                .all(|entry| entry.node_id != "storage"),
+            "external storage providers own their export lifecycle"
         );
         fs::remove_dir_all(root).unwrap();
     }
@@ -32756,6 +35076,78 @@ remote_binary = "/usr/local/bin/macluster"
     }
 
     #[test]
+    fn idempotent_enrollment_skips_maintenance_for_a_ready_queue_member() {
+        let root = test_exports_path();
+        fs::create_dir_all(&root).unwrap();
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            r#"[cluster]
+name="test"
+default_queue="compute"
+login_node="login"
+shared_root="/tmp/macluster-shared"
+share_uuid="00000000-0000-4000-8000-000000000001"
+storage_server="login"
+protocol_version=1
+[queues.compute]
+nodes=["login","worker"]
+scheduler="fifo"
+[nodes.login]
+host="127.0.0.1"
+transport="local"
+remote_binary="/usr/local/bin/macluster"
+machine_uuid="01234567-89ab-cdef-0123-456789abcdef"
+execution_uid=501
+[nodes.worker]
+host="192.0.2.10"
+transport="ssh"
+remote_binary="/usr/local/bin/macluster"
+ssh_user="test"
+ssh_port=22
+machine_uuid="00000000-0000-4000-8000-000000000010"
+execution_uid=501
+"#,
+        )
+        .unwrap();
+        let state_dir = root.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let endpoint = NodeEndpoint::parse("test@192.0.2.10").unwrap();
+
+        let candidate =
+            super::idempotent_enrollment_candidate(&config_path, &state_dir, &endpoint, None)
+                .unwrap()
+                .expect("the ready queue member should use the fast path");
+        assert_eq!(candidate.0, "worker");
+        assert_eq!(candidate.3, "compute");
+
+        fs::write(state_dir.join("maintenance-client.json"), b"{}").unwrap();
+        assert!(
+            super::idempotent_enrollment_candidate(&config_path, &state_dir, &endpoint, None,)
+                .unwrap()
+                .is_none(),
+            "an unfinished maintenance record must use the normal recovery path"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn deferred_cleanup_discovers_the_remote_user_binary() {
+        let root = test_exports_path();
+        let binary = root.join(".local/bin/macluster");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::write(&binary, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let node = local_share_test_node();
+
+        assert_eq!(
+            super::discover_remote_macluster_binary(&node, root.to_str().unwrap()).unwrap(),
+            binary.to_string_lossy()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn local_execution_status_uses_the_active_cluster_config() {
         let root = test_exports_path();
         fs::create_dir_all(&root).expect("create test root");
@@ -33003,6 +35395,7 @@ remote_binary = "/usr/local/bin/macluster"
                         protocol: StorageProtocol::Nfs,
                         state,
                         kind: "MOUNT",
+                        external_storage: false,
                         source_node: "login-01".into(),
                         source_uri: "nfs://login-01/Users/Shared/macluster".into(),
                         target: target.into(),
@@ -33114,7 +35507,7 @@ remote_binary = "/usr/local/bin/macluster"
         );
         assert!(stderr.contains("192.0.2.2 (login-user):"), "{stderr}");
         assert!(stderr.contains("192.0.2.1 (storage-user):"), "{stderr}");
-        assert!(stderr.contains("separate from the SSH login password"));
+        assert!(stderr.contains("do not authorize sudo"));
     }
 
     #[test]
@@ -33962,7 +36355,7 @@ ssh_port = 22
             "the changed root NFS CLI must force a refresh of existing nfs-admin-16 installations"
         );
         assert!(
-            super::nfs_admin_cli_revision_at_least("nfs-admin-18", super::NFS_ADMIN_CLI_REVISION),
+            super::nfs_admin_cli_revision_at_least("nfs-admin-20", super::NFS_ADMIN_CLI_REVISION),
             "a newer root NFS CLI implementation remains compatible"
         );
         assert!(super::nfs_admin_cli_revision_at_least(
@@ -34195,6 +36588,50 @@ ssh_port = 22
     }
 
     #[test]
+    fn combined_power_helper_probe_preserves_each_probe_field() {
+        let probe = super::parse_power_helper_probe(
+            "HELPER=abc\nPLIST=def\nPOWER_SOCKET=1\nADMIN_VERSION=nfs-admin-24\nHELPER_METADATA=0 Regular File 755\nADMIN_SOCKET=0\n",
+        );
+        assert_eq!(
+            probe,
+            super::PowerHelperProbe {
+                helper_digest: "abc".into(),
+                plist_digest: "def".into(),
+                power_socket: "1".into(),
+                admin_version: "nfs-admin-24".into(),
+                helper_metadata: "0 Regular File 755".into(),
+                admin_socket: "0".into(),
+            }
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn privileged_helper_staging_uses_a_stable_adhoc_requirement() {
+        let source = std::env::current_exe().unwrap();
+        let signed = super::stable_signed_helper_binary(&source).unwrap();
+        let output = std::process::Command::new("/usr/bin/codesign")
+            .args(["-d", "-r-"])
+            .arg(&signed.path)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let details = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            details.contains("identifier \"org.macluster.macluster\""),
+            "{details}"
+        );
+        assert!(
+            !details.to_ascii_lowercase().contains("cdhash"),
+            "{details}"
+        );
+    }
+
+    #[test]
     fn pinned_unified_helpers_do_not_use_the_admin_installer_for_routine_setup() {
         assert!(!super::power_helper_admin_setup_allowed(true, false, true));
         assert!(super::power_helper_admin_setup_allowed(true, true, true));
@@ -34352,6 +36789,7 @@ ssh_port = 22
             needs_mount: true,
             force_unmount_existing: false,
             allow_existing_contents: false,
+            profile: NfsMountProfile::LowLatency,
         }]);
         let NfsAdminOperation::Mount { mounts } = admin.operation else {
             panic!("mount request expected");
@@ -34371,6 +36809,7 @@ ssh_port = 22
             needs_mount: false,
             force_unmount_existing: false,
             allow_existing_contents: false,
+            profile: NfsMountProfile::LowLatency,
         }]);
 
         assert_eq!(
@@ -34389,6 +36828,7 @@ ssh_port = 22
                     share_uuid: "79b24deb-6e78-5720-aaee-1ff0fb8d35f4".into(),
                     alias: None,
                     allow_existing_contents: false,
+                    profile: NfsMountProfile::LowLatency,
                 }],
             },
         };
@@ -34538,12 +36978,12 @@ ssh_port = 22
             .unwrap()
             .expect("stage a helper for the test peer UID");
         let staged_digest = local_sha256(Path::new(&setup.staged_binary)).unwrap();
+        let expected_helper =
+            super::stable_signed_helper_binary(&std::env::current_exe().unwrap()).unwrap();
+        let expected_digest = local_sha256(&expected_helper.path).unwrap();
         let plist = fs::read_to_string(&setup.staged_plist).unwrap();
         cleanup_power_helper_stage(&node, &setup);
-        assert_eq!(
-            staged_digest,
-            local_sha256(&std::env::current_exe().unwrap()).unwrap()
-        );
+        assert_eq!(staged_digest, expected_digest);
         assert!(plist.contains(super::UNIFIED_HELPER_PATH));
         assert!(plist.contains("<string>internal</string>"));
         assert!(plist.contains("<string>power-helper</string>"));

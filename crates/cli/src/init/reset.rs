@@ -2233,6 +2233,7 @@ fn cleanup_resources(journal: &mut ResetJournal, plan: &ResetPlan, path: &Path) 
                     share_uuid: mount.share_uuid.clone(),
                     alias: None,
                     allow_existing_contents: false,
+                    profile: macluster_protocol::nfs_admin::NfsMountProfile::LowLatency,
                 });
             }
         }

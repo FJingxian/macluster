@@ -307,6 +307,7 @@ pub(super) fn plan(
             needs_privileged_mkdir: true,
             force_unmount_existing: false,
             allow_existing_contents: false,
+            profile: super::nfs_mount_profile_for_transport(storage.transport),
         },
         preparation,
         backup_path: backup,

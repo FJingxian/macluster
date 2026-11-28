@@ -568,7 +568,7 @@ fn serve_client_with_limiter(
     let bytes = read_limited(stream)?;
     let request: SmbCredentialRequest =
         serde_json::from_slice(&bytes).map_err(|_| "invalid SMB credential request".to_owned())?;
-    let result = if matches!(request.operation, SmbCredentialOperation::Ping) {
+    let result = if !operation_requires_cluster_pin(&request.operation) {
         process_request(request, Id128::random(), vault, actual_uid)
     } else {
         read_pinned_cluster(Path::new(CLUSTER_PIN))
@@ -582,6 +582,13 @@ fn serve_client_with_limiter(
             write_reply(stream, SmbCredentialReply::failure(error.to_string()))
         }
     }
+}
+
+fn operation_requires_cluster_pin(operation: &SmbCredentialOperation) -> bool {
+    !matches!(
+        operation,
+        SmbCredentialOperation::Ping | SmbCredentialOperation::UnmountSmb { .. }
+    )
 }
 
 fn process_request(
@@ -951,7 +958,7 @@ fn arp_delete_arguments(host: &str) -> [&str; 2] {
     ["-d", host]
 }
 
-fn smb_tcp_endpoint_reachable(host: &str, port: u16, timeout: Duration) -> bool {
+fn tcp_endpoint_reachable(host: &str, port: u16, timeout: Duration) -> bool {
     let Ok(server) = host.parse::<Ipv4Addr>() else {
         return false;
     };
@@ -970,6 +977,91 @@ fn route_output_uses_interface(output: &str, interface: &str) -> bool {
             .strip_prefix("interface:")
             .is_some_and(|value| value.trim() == interface)
     })
+}
+
+fn network_service_for_device(output: &str, device: &str) -> Option<String> {
+    let mut service = None;
+    for line in output.lines() {
+        let line = line.trim();
+        if let Some(name) = line
+            .strip_prefix('(')
+            .and_then(|line| line.split_once(") "))
+            .map(|(_, name)| name.trim())
+            .filter(|name| !name.is_empty())
+        {
+            service = Some(name.to_owned());
+            continue;
+        }
+        if line.starts_with("(Hardware Port:")
+            && line
+                .split(',')
+                .any(|field| field.trim().trim_end_matches(')') == format!("Device: {device}"))
+        {
+            return service;
+        }
+    }
+    None
+}
+
+fn persist_direct_subnet_route(
+    interface: &str,
+    network: &str,
+    netmask: &str,
+) -> Result<(), String> {
+    let order = Command::new("/usr/sbin/networksetup")
+        .arg("-listnetworkserviceorder")
+        .output()
+        .map_err(|error| format!("inspect macOS network services: {error}"))?;
+    if !order.status.success() {
+        return Err(format!(
+            "inspect macOS network services exited with {}: {}",
+            order.status,
+            String::from_utf8_lossy(&order.stderr).trim()
+        ));
+    }
+    let Some(service) =
+        network_service_for_device(&String::from_utf8_lossy(&order.stdout), interface)
+    else {
+        return Err(format!(
+            "no macOS network service owns direct storage interface {interface}"
+        ));
+    };
+    let existing = Command::new("/usr/sbin/networksetup")
+        .args(["-getadditionalroutes", &service])
+        .output()
+        .map_err(|error| format!("inspect additional routes for {service}: {error}"))?;
+    if !existing.status.success() {
+        return Err(format!(
+            "inspect additional routes for {service} exited with {}: {}",
+            existing.status,
+            String::from_utf8_lossy(&existing.stderr).trim()
+        ));
+    }
+    let existing = String::from_utf8_lossy(&existing.stdout);
+    if existing.contains(network) && existing.contains(netmask) {
+        return Ok(());
+    }
+    if !existing
+        .to_ascii_lowercase()
+        .contains("there are no additional ipv4 routes")
+    {
+        // Preserve operator-defined routes rather than replacing the whole
+        // list. The root NFS/SMB recovery loop still repairs the runtime route.
+        return Ok(());
+    }
+    let saved = Command::new("/usr/sbin/networksetup")
+        .args(["-setadditionalroutes", &service, network, netmask, ""])
+        .output()
+        .map_err(|error| format!("persist direct storage route on {service}: {error}"))?;
+    if saved.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "persist direct storage route {network}/{netmask} on {service} exited with {}: {}",
+            saved.status,
+            String::from_utf8_lossy(&saved.stderr).trim()
+        ))
+    }
 }
 
 fn same_subnet_direct_route(server: Ipv4Addr) -> Option<(String, Ipv4Addr, Ipv4Addr)> {
@@ -1023,31 +1115,50 @@ fn same_subnet_direct_route(server: Ipv4Addr) -> Option<(String, Ipv4Addr, Ipv4A
     best.map(|(_, interface, network, netmask)| (interface, network, netmask))
 }
 
-fn ensure_same_subnet_storage_route(server_host: &str) -> Result<(), String> {
+/// Restore macOS's direct-subnet route when a storage server on a bridge is
+/// locally configured but a network-service refresh removed the connected
+/// route. Both SMB and NFS recovery use this helper.
+pub fn ensure_same_subnet_direct_route(
+    server_host: &str,
+    port: u16,
+    initial_timeout: Duration,
+) -> Result<(), String> {
     let server = server_host
         .parse::<Ipv4Addr>()
-        .map_err(|_| format!("SMB server host '{server_host}' is not an IPv4 address"))?;
-    if smb_tcp_endpoint_reachable(server_host, 445, Duration::from_millis(750)) {
-        return Ok(());
-    }
+        .map_err(|_| format!("storage server host '{server_host}' is not an IPv4 address"))?;
     let Some((interface, network, netmask)) = same_subnet_direct_route(server) else {
         return Ok(());
     };
+    let current = Command::new("/sbin/route")
+        .args(["-n", "get", "-host", server_host])
+        .output()
+        .map_err(|error| format!("inspect the route to storage server {server_host}: {error}"))?;
+    let current_text = String::from_utf8_lossy(&current.stdout);
+    if current.status.success()
+        && route_output_is_direct(&current_text)
+        && route_output_uses_interface(&current_text, &interface)
+        && tcp_endpoint_reachable(server_host, port, initial_timeout)
+    {
+        return Ok(());
+    }
+    let network = network.to_string();
+    let netmask = netmask.to_string();
+    let _ = persist_direct_subnet_route(&interface, &network, &netmask);
     // An unreachable server can still have a stale host route marked direct.
     // Remove only that exact host route, then restore the connected subnet
     // route that lets macOS build the scoped neighbor entry.
     let _ = Command::new("/sbin/route")
         .args(route_delete_arguments(server_host, &interface))
         .output();
-    let network = network.to_string();
-    let netmask = netmask.to_string();
     let added = Command::new("/sbin/route")
         .args(direct_storage_subnet_route_arguments(
             &network, &netmask, &interface,
         ))
         .output()
         .map_err(|error| {
-            format!("add direct SMB subnet route {network}/{netmask} through {interface}: {error}")
+            format!(
+                "add direct storage subnet route {network}/{netmask} through {interface}: {error}"
+            )
         })?;
     if !added.status.success()
         && !String::from_utf8_lossy(&added.stderr)
@@ -1055,7 +1166,7 @@ fn ensure_same_subnet_storage_route(server_host: &str) -> Result<(), String> {
             .contains("file exists")
     {
         return Err(format!(
-            "add direct SMB subnet route {network}/{netmask} through {interface} exited with {}: {}",
+            "add direct storage subnet route {network}/{netmask} through {interface} exited with {}: {}",
             added.status,
             String::from_utf8_lossy(&added.stderr).trim()
         ));
@@ -1066,19 +1177,23 @@ fn ensure_same_subnet_storage_route(server_host: &str) -> Result<(), String> {
     let verified = Command::new("/sbin/route")
         .args(["-n", "get", "-host", server_host])
         .output()
-        .map_err(|error| format!("verify the route to SMB server {server_host}: {error}"))?;
+        .map_err(|error| format!("verify the route to storage server {server_host}: {error}"))?;
     let verified_text = String::from_utf8_lossy(&verified.stdout);
     if verified.status.success()
         && route_output_is_direct(&verified_text)
         && route_output_uses_interface(&verified_text, &interface)
-        && smb_tcp_endpoint_reachable(server_host, 445, Duration::from_secs(1))
+        && tcp_endpoint_reachable(server_host, port, Duration::from_secs(1))
     {
         Ok(())
     } else {
         Err(format!(
-            "SMB server {server_host} is not reachable through direct route {network}/{netmask} on {interface}"
+            "storage server {server_host} is not reachable through direct route {network}/{netmask} on {interface}"
         ))
     }
+}
+
+fn ensure_same_subnet_storage_route(server_host: &str) -> Result<(), String> {
+    ensure_same_subnet_direct_route(server_host, 445, Duration::from_millis(750))
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1942,12 +2057,13 @@ mod tests {
         CredentialVault, FileSecretStore, KeychainCredentialVault, MemorySecretStore,
         SMB_UNMOUNT_TIMEOUT, SecretStore, SmbMountBackend, SmbMountReadability,
         arp_delete_arguments, confirm_unmount_completion, direct_storage_subnet_route_arguments,
-        ensure_smb_logical_alias, merge_smb_multichannel_disabled, read_pinned_cluster,
-        reconcile_smb_mount_with_backend, record_smb_repair_failure, remove_smb_logical_alias,
-        route_delete_arguments, route_output_interface, route_output_is_direct,
-        run_bounded_process_group, serve_client_with, smb_mount_arguments, smb_repair_allowed,
-        smb_tcp_endpoint_reachable, smb_unmount_arguments, smb_unmount_invocation,
-        unmount_smb_with, write_bridge_smb_multichannel_config,
+        ensure_smb_logical_alias, merge_smb_multichannel_disabled, network_service_for_device,
+        operation_requires_cluster_pin, read_pinned_cluster, reconcile_smb_mount_with_backend,
+        record_smb_repair_failure, remove_smb_logical_alias, route_delete_arguments,
+        route_output_interface, route_output_is_direct, run_bounded_process_group,
+        serve_client_with, smb_mount_arguments, smb_repair_allowed, smb_unmount_arguments,
+        smb_unmount_invocation, tcp_endpoint_reachable, unmount_smb_with,
+        write_bridge_smb_multichannel_config,
     };
 
     fn cluster() -> Id128 {
@@ -2483,6 +2599,22 @@ mod tests {
     #[test]
     fn same_subnet_storage_route_is_pinned_to_its_direct_interface() {
         assert_eq!(
+            network_service_for_device(
+                "(1) Thunderbolt Bridge\n(Hardware Port: Thunderbolt Bridge, Device: bridge0)\n",
+                "bridge0"
+            )
+            .as_deref(),
+            Some("Thunderbolt Bridge")
+        );
+        assert_eq!(
+            network_service_for_device(
+                "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n(2) Thunderbolt Bridge\n(Hardware Port: Thunderbolt Bridge, Device: bridge0)\n",
+                "bridge0"
+            )
+            .as_deref(),
+            Some("Thunderbolt Bridge")
+        );
+        assert_eq!(
             direct_storage_subnet_route_arguments("192.0.2.0", "255.255.255.0", "bridge0"),
             [
                 "-n",
@@ -2507,7 +2639,7 @@ mod tests {
         );
         assert_eq!(arp_delete_arguments("192.0.2.5"), ["-d", "192.0.2.5"]);
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        assert!(smb_tcp_endpoint_reachable(
+        assert!(tcp_endpoint_reachable(
             "127.0.0.1",
             listener.local_addr().unwrap().port(),
             std::time::Duration::from_millis(500)
@@ -2563,6 +2695,21 @@ mod tests {
             "a user-owned cluster pin is not trusted"
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unmount_cleanup_does_not_require_a_cluster_pin() {
+        assert!(!operation_requires_cluster_pin(
+            &SmbCredentialOperation::UnmountSmb {
+                target: "/Users/Shared/.macluster-mounts/share".into(),
+                logical: "/Users/test/share".into(),
+                logical_target: "/Users/Shared/.macluster-mounts/share".into(),
+                force: false,
+            }
+        ));
+        assert!(operation_requires_cluster_pin(
+            &SmbCredentialOperation::Delete { key: key("nas-01") }
+        ));
     }
 
     #[test]

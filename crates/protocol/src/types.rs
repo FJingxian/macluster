@@ -844,7 +844,7 @@ mod interactive_job_compatibility_tests {
     };
     use crate::{
         identifiers::{ControllerUuid, Id128},
-        nfs_admin::{NfsAlias, NfsExportCleanup, NfsMount},
+        nfs_admin::{NfsAlias, NfsExportCleanup, NfsMount, NfsMountProfile},
     };
     use serde_json::json;
 
@@ -976,6 +976,7 @@ mod interactive_job_compatibility_tests {
                 share_uuid: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into(),
                 alias: None,
                 allow_existing_contents: false,
+                profile: NfsMountProfile::LowLatency,
             }],
             obsolete_aliases: vec![NfsAlias {
                 path: "/srv/old".into(),

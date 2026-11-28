@@ -1,6 +1,7 @@
 //! Privileged, narrowly scoped recovery of approved NFS mounts after boot.
 use crate::node_admin::{NamedShareMountStatus, named_share_mount_status};
-use macluster_protocol::{framing::sha256_hex, identifiers::Id128};
+use macluster_power_helper::ensure_same_subnet_direct_route;
+use macluster_protocol::{framing::sha256_hex, identifiers::Id128, nfs_admin::NfsMountProfile};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -17,9 +18,10 @@ const DEPLOYED_HELPER: &str = crate::node_admin::UNIFIED_HELPER_PATH;
 // Privileged service release version, independent of the Agent build. Bump
 // whenever recovery behavior or its runtime dependencies change (including
 // named_share_mount_status and run_child_bounded). Comments/tests need no bump.
-const SERVICE_VERSION: &str = "nfs-recovery-23";
+const SERVICE_VERSION: &str = "nfs-recovery-32";
 pub(crate) const NFS_MOUNT_LOCK_PATH: &str = "/var/run/org.macluster.nfs-mount.lock";
 pub(crate) const NFS_MOUNT_TIMEOUT_SECS: &str = "10";
+const NFS_PORT: u16 = 2049;
 const DEFERRED_IO_UPGRADE_RETRY_SECS: u64 = 300;
 // macOS and some NFS servers negotiate lower values than the requested mount
 // options. Accept those lower values, but reject the oversized read windows
@@ -28,18 +30,48 @@ const DEFERRED_IO_UPGRADE_RETRY_SECS: u64 = 300;
 const MIN_EFFECTIVE_NFS_BLOCK_SIZE: u32 = 32 * 1024;
 const MIN_EFFECTIVE_NFS_READAHEAD: u32 = 16;
 const MAX_EFFECTIVE_NFS_BLOCK_SIZE: u32 = 1024 * 1024;
-const MAX_EFFECTIVE_NFS_READAHEAD: u32 = 16;
+const MAX_EFFECTIVE_NFS_READAHEAD: u32 = 64;
 const MIN_EFFECTIVE_NFS_TIMEOUT: u32 = 100;
 const MIN_EFFECTIVE_NFS_RETRANSMISSIONS: u32 = 5;
-// Request 1 MiB reads with a 16-request read-ahead window. The 1 MiB block
-// preserves sequential throughput, while 1 MiB/128 caused sustained reads to
-// stop responding on the Mini's 2.5GbE bridge. Keep TCP explicit but allow the
-// client and server to negotiate NFS version for provider compatibility.
-// A hard mount can leave a task blocked in an uninterruptible vnode lookup
-// after the node's interface address changes. Bound retries so the task fails
-// visibly and the recovery service can reconnect instead of wedging the node.
+// Login-hosted software paths retain the lower-latency 64 KiB profile that was
+// faster for real GWAS imports and toolchain metadata. External storage nodes
+// use a bulk profile with 1 MiB requests: their synchronous export latency
+// otherwise turns each 64 KiB flush into a scan-wide stall. Keep both ranges
+// bounded so a provider can negotiate lower values without repeated remounts.
+// Login software shares keep bounded soft retries because their addresses can
+// move with the login role. External storage mounts use hard,intr: a transient
+// bridge/server pause must not surface as ETIMEDOUT in the middle of a read or
+// write, while Ctrl-C and the node recovery service remain available.
+// Cluster data paths are consumed by independent jobs. Keeping advisory locks
+// client-local avoids making ordinary reads and writes depend on an unreliable
+// NAS NLM/lockd service. Cross-client writes to one mutable file still require
+// scheduler-level coordination.
 pub(crate) const NFS_MOUNT_OPTIONS: &str =
-    "tcp,soft,resvport,intr,timeo=100,retrans=5,rsize=1048576,wsize=65536,readahead=16";
+    "tcp,soft,locallocks,resvport,intr,timeo=100,retrans=5,rsize=65536,wsize=65536,readahead=32";
+pub(crate) const NFS_BULK_MOUNT_OPTIONS: &str =
+    "tcp,hard,locallocks,resvport,intr,timeo=100,retrans=10,rsize=262144,wsize=262144,readahead=32";
+
+pub(crate) fn nfs_mount_options(profile: NfsMountProfile) -> &'static str {
+    match profile {
+        NfsMountProfile::LowLatency => NFS_MOUNT_OPTIONS,
+        NfsMountProfile::Bulk => NFS_BULK_MOUNT_OPTIONS,
+    }
+}
+
+fn profile_arg(profile: NfsMountProfile) -> &'static str {
+    match profile {
+        NfsMountProfile::LowLatency => "low-latency",
+        NfsMountProfile::Bulk => "bulk",
+    }
+}
+
+fn parse_profile_arg(value: &str) -> Result<NfsMountProfile, String> {
+    match value {
+        "low-latency" => Ok(NfsMountProfile::LowLatency),
+        "bulk" => Ok(NfsMountProfile::Bulk),
+        _ => Err("invalid NFS mount profile".into()),
+    }
+}
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 // One recovery attempt can run five bounded child commands. Leave margin for
 // process termination and lock handoff before install/remove gives up.
@@ -52,6 +84,8 @@ struct Manifest {
     execution_uid: u32,
     #[serde(default)]
     allow_existing_contents: bool,
+    #[serde(default)]
+    profile: NfsMountProfile,
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Status {
@@ -86,7 +120,13 @@ pub(crate) fn version_marker_path(target: &Path) -> PathBuf {
     directory(target).join("version")
 }
 pub(crate) fn helper_version() -> String {
-    SERVICE_VERSION.to_owned()
+    helper_version_for_policy(NFS_MOUNT_OPTIONS, NFS_BULK_MOUNT_OPTIONS)
+}
+
+fn helper_version_for_policy(low_latency: &str, bulk: &str) -> String {
+    let policy = format!("{low_latency}\0{bulk}");
+    let digest = sha256_hex(policy.as_bytes()).expect("SHA256");
+    format!("{SERVICE_VERSION}-p{}", &digest[..12])
 }
 
 /// Check the recovery service version only for configured NFS mounts that are
@@ -126,7 +166,7 @@ fn active_installations_current_at(
             Ok(version) => version,
             Err(_) => return None,
         };
-        if version.trim_end() != SERVICE_VERSION {
+        if version.trim_end() != helper_version() {
             return Some(false);
         }
     }
@@ -142,6 +182,7 @@ pub(crate) fn installation_probe_script(target: &Path) -> String {
 }
 
 fn installation_check_script(dir: &Path, plist: &Path, service: &str, launchctl: &Path) -> String {
+    let expected_version = helper_version();
     let mut checks = Vec::new();
     for file in [
         dir.join("manifest.json"),
@@ -155,7 +196,7 @@ fn installation_check_script(dir: &Path, plist: &Path, service: &str, launchctl:
     checks.push(format!(
         "[ \"$(/bin/cat {} 2>/dev/null)\" = {} ]",
         quote(&dir.join("version").to_string_lossy()),
-        quote(SERVICE_VERSION)
+        quote(&expected_version)
     ));
     checks.push(format!(
         "{} print {} >/dev/null 2>&1",
@@ -182,6 +223,7 @@ pub(crate) fn install_script(
     uuid: &str,
     execution_uid: Option<u32>,
     allow_existing_contents: bool,
+    profile: NfsMountProfile,
 ) -> String {
     let dir = quote(&directory(target).to_string_lossy());
     let helper = quote(DEPLOYED_HELPER);
@@ -189,15 +231,16 @@ pub(crate) fn install_script(
         .map(|uid| uid.to_string())
         .unwrap_or_else(|| "${SUDO_UID:?missing execution UID}".into());
     format!(
-        "[ ! -L {root} ] && [ ! -L {dir} ] || {{ echo 'unsafe NFS recovery install path' >&2; exit 1; }}\n/bin/mkdir -p {dir}\n/usr/sbin/chown root:wheel {root}\n/bin/chmod 755 {root}\n/usr/sbin/chown root:wheel {dir}\n/bin/chmod 755 {dir}\nif [ ! -x {helper} ] || [ -L {helper} ]; then echo 'unified macluster helper is not executable' >&2; exit 1; fi\n{helper} internal nfs-recovery install {} {} {} {uid}{}\n/bin/rm -f {dir}/macluster {dir}/macluster.next\n",
+        "[ ! -L {root} ] && [ ! -L {dir} ] || {{ echo 'unsafe NFS recovery install path' >&2; exit 1; }}\n/bin/mkdir -p {dir}\n/usr/sbin/chown root:wheel {root}\n/bin/chmod 755 {root}\n/usr/sbin/chown root:wheel {dir}\n/bin/chmod 755 {dir}\nif [ ! -x {helper} ] || [ -L {helper} ]; then echo 'unified macluster helper is not executable' >&2; exit 1; fi\n{helper} internal nfs-recovery install {} {} {} {uid} {} {}\n/bin/rm -f {dir}/macluster {dir}/macluster.next\n",
         quote(source),
         quote(&target.to_string_lossy()),
         quote(uuid),
         if allow_existing_contents {
-            " --overlay-existing"
+            "overlay"
         } else {
-            ""
+            "strict"
         },
+        quote(profile_arg(profile)),
         root = quote(ROOT),
     )
 }
@@ -208,21 +251,23 @@ pub(crate) fn refresh_script(
     uuid: &str,
     execution_uid: Option<u32>,
     allow_existing_contents: bool,
+    profile: NfsMountProfile,
 ) -> String {
     let helper = quote(DEPLOYED_HELPER);
     let uid = execution_uid
         .map(|uid| uid.to_string())
         .unwrap_or_else(|| "${SUDO_UID:?missing execution UID}".into());
     format!(
-        "if [ ! -x {helper} ] || [ -L {helper} ]; then echo 'unified macluster helper is not executable' >&2; exit 1; fi\n{helper} internal nfs-recovery refresh {} {} {} {uid}{}\n",
+        "if [ ! -x {helper} ] || [ -L {helper} ]; then echo 'unified macluster helper is not executable' >&2; exit 1; fi\n{helper} internal nfs-recovery refresh {} {} {} {uid} {} {}\n",
         quote(source),
         quote(&target.to_string_lossy()),
         quote(uuid),
         if allow_existing_contents {
-            " --overlay-existing"
+            "overlay"
         } else {
-            ""
+            "strict"
         },
+        quote(profile_arg(profile)),
     )
 }
 
@@ -332,6 +377,23 @@ fn expected(source: &str, target: &Path, mounts: &str) -> Result<bool, String> {
         }
     }
 }
+
+fn nfs_source_ipv4_host(source: &str) -> Option<&str> {
+    let (host, path) = source.split_once(':')?;
+    if path.is_empty() || host.parse::<std::net::Ipv4Addr>().is_err() {
+        return None;
+    }
+    Some(host)
+}
+
+fn ensure_source_storage_route(source: &str) -> Result<(), String> {
+    let Some(host) = nfs_source_ipv4_host(source) else {
+        return Ok(());
+    };
+    ensure_same_subnet_direct_route(host, NFS_PORT, Duration::from_millis(750))
+        .map_err(|error| format!("restore direct route to NFS server {host}: {error}"))
+}
+
 fn nfs_mount_is_not_responding(output: &str, target: &Path) -> bool {
     let prefix = format!("{} from ", target.display());
     let mut in_target = false;
@@ -377,7 +439,7 @@ fn nfs_mount_parameters(output: &str, target: &Path) -> Option<String> {
     (!parameters.trim().is_empty()).then_some(parameters)
 }
 
-fn nfs_mount_needs_io_upgrade(output: &str, target: &Path) -> bool {
+fn nfs_mount_needs_io_upgrade(output: &str, target: &Path, profile: NfsMountProfile) -> bool {
     let Some(parameters) = nfs_mount_parameters(output, target) else {
         // Unknown `nfsstat` layouts are not a reason to disturb an otherwise
         // healthy mount. New mounts still receive the managed options below.
@@ -393,21 +455,52 @@ fn nfs_mount_needs_io_upgrade(output: &str, target: &Path) -> bool {
             .find_map(|option| option.strip_prefix(name)?.strip_prefix('='))
             .and_then(|value| value.parse::<u32>().ok())
     };
-    !options.contains(&"soft")
+    let nfsv3 = options
+        .iter()
+        .any(|option| matches!(*option, "vers=3" | "nfsvers=3"))
+        || !options
+            .iter()
+            .any(|option| option.starts_with("vers=") || option.starts_with("nfsvers="));
+    let (min_retrans, min_block_size, min_readahead, max_block_size, max_readahead) = match profile
+    {
+        NfsMountProfile::LowLatency => (
+            MIN_EFFECTIVE_NFS_RETRANSMISSIONS,
+            MIN_EFFECTIVE_NFS_BLOCK_SIZE,
+            MIN_EFFECTIVE_NFS_READAHEAD,
+            MAX_EFFECTIVE_NFS_BLOCK_SIZE,
+            MAX_EFFECTIVE_NFS_READAHEAD,
+        ),
+        NfsMountProfile::Bulk => (
+            10,
+            MIN_EFFECTIVE_NFS_BLOCK_SIZE,
+            32,
+            512 * 1024,
+            MAX_EFFECTIVE_NFS_READAHEAD,
+        ),
+    };
+    match profile {
+        NfsMountProfile::LowLatency if !options.contains(&"soft") || options.contains(&"hard") => {
+            return true;
+        }
+        NfsMountProfile::Bulk if !options.contains(&"hard") || options.contains(&"soft") => {
+            return true;
+        }
+        _ => {}
+    }
+    nfsv3 && !options.contains(&"locallocks")
         || numeric_option("timeo").is_some_and(|actual| actual < MIN_EFFECTIVE_NFS_TIMEOUT)
-        || numeric_option("retrans")
-            .is_some_and(|actual| actual < MIN_EFFECTIVE_NFS_RETRANSMISSIONS)
+        || numeric_option("retrans").is_some_and(|actual| actual < min_retrans)
         || [
-            ("rsize", MIN_EFFECTIVE_NFS_BLOCK_SIZE),
-            ("wsize", MIN_EFFECTIVE_NFS_BLOCK_SIZE),
-            ("readahead", MIN_EFFECTIVE_NFS_READAHEAD),
+            ("rsize", min_block_size),
+            ("wsize", min_block_size),
+            ("readahead", min_readahead),
         ]
         .into_iter()
         .any(|(name, minimum)| numeric_option(name).is_some_and(|actual| actual < minimum))
         || [
-            ("rsize", MAX_EFFECTIVE_NFS_BLOCK_SIZE),
-            ("wsize", MAX_EFFECTIVE_NFS_BLOCK_SIZE),
-            ("readahead", MAX_EFFECTIVE_NFS_READAHEAD),
+            ("rsize", max_block_size),
+            ("wsize", max_block_size),
+            ("readahead", max_readahead),
         ]
         .into_iter()
         .any(|(name, maximum)| numeric_option(name).is_some_and(|actual| actual > maximum))
@@ -417,6 +510,7 @@ fn remount_with_managed_io_options(
     source: &str,
     target: &Path,
     allow_existing_contents: bool,
+    profile: NfsMountProfile,
     execute: &mut impl FnMut(&str, &[&str]) -> Result<String, String>,
 ) -> Result<bool, String> {
     let target_text = target.to_string_lossy();
@@ -495,7 +589,7 @@ fn remount_with_managed_io_options(
         }
     }
 
-    ensure_mount(source, target, allow_existing_contents, execute)?;
+    ensure_mount(source, target, allow_existing_contents, profile, execute)?;
     Ok(true)
 }
 
@@ -503,6 +597,7 @@ fn ensure_mount(
     source: &str,
     target: &Path,
     allow_existing_contents: bool,
+    profile: NfsMountProfile,
     execute: &mut impl FnMut(&str, &[&str]) -> Result<String, String>,
 ) -> Result<(), String> {
     let mounts = execute("/sbin/mount", &[])?;
@@ -520,7 +615,7 @@ fn ensure_mount(
             NFS_MOUNT_LOCK_PATH,
             "/sbin/mount_nfs",
             "-o",
-            NFS_MOUNT_OPTIONS,
+            nfs_mount_options(profile),
             source,
             &target.to_string_lossy(),
         ],
@@ -550,7 +645,7 @@ fn ensure_mount(
                 NFS_MOUNT_LOCK_PATH,
                 "/sbin/mount_nfs",
                 "-o",
-                NFS_MOUNT_OPTIONS,
+                nfs_mount_options(profile),
                 source,
                 &target.to_string_lossy(),
             ],
@@ -697,6 +792,7 @@ fn force_refresh_mount(
     source: &str,
     target: &Path,
     allow_existing_contents: bool,
+    profile: NfsMountProfile,
     execute: &mut impl FnMut(&str, &[&str]) -> Result<String, String>,
 ) -> Result<(), String> {
     let mounts = execute("/sbin/mount", &[])?;
@@ -725,13 +821,14 @@ fn force_refresh_mount(
             return Err(format!("mount conflict at {}: {other}", target.display()));
         }
     }
-    ensure_mount(source, target, allow_existing_contents, execute)
+    ensure_mount(source, target, allow_existing_contents, profile, execute)
 }
 fn refresh_if_not_responding(
     source: &str,
     target: &Path,
     allow_existing_contents: bool,
-    allow_io_upgrade: bool,
+    force_io_refresh: bool,
+    profile: NfsMountProfile,
     execute: &mut impl FnMut(&str, &[&str]) -> Result<String, String>,
 ) -> Result<MountRefresh, String> {
     let mounts = execute("/sbin/mount", &[])?;
@@ -741,17 +838,24 @@ fn refresh_if_not_responding(
     // macOS ships nfsstat in /usr/bin (unlike several BSD/Linux layouts).
     let status = execute("/usr/bin/nfsstat", &["-m"])?;
     if nfs_mount_is_not_responding(&status, target) {
-        force_refresh_mount(source, target, allow_existing_contents, execute)?;
-        return Ok(MountRefresh::Refreshed);
+        if profile == NfsMountProfile::LowLatency {
+            force_refresh_mount(source, target, allow_existing_contents, profile, execute)?;
+            return Ok(MountRefresh::Refreshed);
+        }
+        // A hard,intr storage mount intentionally rides through transient
+        // disconnects. Unmounting it from a 15-second watchdog would turn that
+        // recovery into an I/O failure for the active task.
+        return Ok(MountRefresh::NoChange);
     }
-    if nfs_mount_needs_io_upgrade(&status, target) {
-        if !allow_io_upgrade {
+    if nfs_mount_needs_io_upgrade(&status, target, profile) {
+        if !force_io_refresh {
             return Ok(MountRefresh::IoUpgradeDeferred);
         }
         return match remount_with_managed_io_options(
             source,
             target,
             allow_existing_contents,
+            profile,
             execute,
         )? {
             true => Ok(MountRefresh::Refreshed),
@@ -903,14 +1007,15 @@ fn refreshed_manifest(
     uuid: &str,
     execution_uid: u32,
     allow_existing_contents: bool,
+    profile: NfsMountProfile,
 ) -> Result<Manifest, String> {
     let uuid = Id128::parse(uuid).map_err(|e| e.to_string())?.to_string();
     if let Some(old) = old {
-        let old_uuid = Id128::parse(&old.uuid)
-            .map_err(|e| e.to_string())?
-            .to_string();
-        if old.target != target || old_uuid != uuid {
-            return Err("NFS recovery identity changed; refusing helper refresh".into());
+        Id128::parse(&old.uuid).map_err(|e| e.to_string())?;
+        if old.target != target {
+            return Err(
+                "another share owns this NFS recovery target; refusing helper refresh".into(),
+            );
         }
     }
     Ok(Manifest {
@@ -919,6 +1024,7 @@ fn refreshed_manifest(
         uuid,
         execution_uid,
         allow_existing_contents,
+        profile,
     })
 }
 
@@ -1032,7 +1138,7 @@ fn recover_mount(
 
 fn recover_mount_with_io_upgrade(
     manifest: &Manifest,
-    allow_io_upgrade: bool,
+    force_io_refresh: bool,
     mut execute: impl FnMut(&str, &[&str]) -> Result<String, String>,
 ) -> Result<MountRefresh, String> {
     let target = &manifest.target;
@@ -1040,13 +1146,15 @@ fn recover_mount_with_io_upgrade(
         &manifest.source,
         target,
         manifest.allow_existing_contents,
+        manifest.profile,
         &mut execute,
     )?;
     refresh_if_not_responding(
         &manifest.source,
         target,
         manifest.allow_existing_contents,
-        allow_io_upgrade,
+        force_io_refresh,
+        manifest.profile,
         &mut execute,
     )
 }
@@ -1116,10 +1224,15 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         return Err("NFS recovery setup requires administrator authorization".into());
     }
     let action = args.first().map(String::as_str).unwrap_or("");
+    if action == "ensure-route" {
+        if args.len() != 2 {
+            return Err("invalid internal NFS route reconciliation arguments".into());
+        }
+        return ensure_source_storage_route(&args[1]);
+    }
     let target = match (action, args.len()) {
         ("recover", 2) => Path::new(&args[1]),
-        ("install", 5 | 6) | ("remove", 4) => Path::new(&args[2]),
-        ("refresh", 5 | 6) => Path::new(&args[2]),
+        ("install", 5 | 6 | 7) | ("refresh", 5 | 6 | 7) | ("remove", 4) => Path::new(&args[2]),
         _ => return Err("invalid internal NFS recovery arguments".into()),
     };
     valid_target(target)?;
@@ -1131,15 +1244,21 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     match action {
         "install" => {
             let allow_existing_contents = match args.get(5).map(String::as_str) {
-                None => false,
-                Some("--overlay-existing") => true,
-                Some(_) => return Err("invalid NFS recovery overlay option".into()),
+                None | Some("strict") => false,
+                Some("overlay" | "--overlay-existing") => true,
+                _ => return Err("invalid NFS recovery overlay option".into()),
             };
+            let profile = args
+                .get(6)
+                .map(|value| parse_profile_arg(value))
+                .transpose()?
+                .unwrap_or_default();
             let source = &args[1];
             let uuid = Id128::parse(&args[3])
                 .map_err(|error| format!("invalid NFS recovery share UUID: {error}"))?
                 .to_string();
             cleanup_sibling_recoveries(source, target)?;
+            ensure_source_storage_route(source)?;
             if !expected(source, target, &mount_table()?)? {
                 return Err("cannot authorize recovery before the NFS mount is verified".into());
             }
@@ -1151,6 +1270,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                 target,
                 allow_existing_contents,
                 false,
+                profile,
                 &mut |program, args| bounded(program, args),
             )?;
             if manifest_path.exists() {
@@ -1168,6 +1288,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                     uuid,
                     execution_uid,
                     allow_existing_contents,
+                    profile,
                 },
             )?;
             write_json(&dir.join("status.json"), &Status::default())?;
@@ -1176,10 +1297,15 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         }
         "refresh" => {
             let allow_existing_contents = match args.get(5).map(String::as_str) {
-                None => false,
-                Some("--overlay-existing") => true,
-                Some(_) => return Err("invalid NFS recovery overlay option".into()),
+                None | Some("strict") => false,
+                Some("overlay" | "--overlay-existing") => true,
+                _ => return Err("invalid NFS recovery overlay option".into()),
             };
+            let profile = args
+                .get(6)
+                .map(|value| parse_profile_arg(value))
+                .transpose()?
+                .unwrap_or_default();
             let source = &args[1];
             let uuid = Id128::parse(&args[3])
                 .map_err(|e| e.to_string())?
@@ -1199,16 +1325,22 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                 &uuid,
                 execution_uid,
                 allow_existing_contents,
+                profile,
             )?;
+            ensure_source_storage_route(&manifest.source)?;
             unload(target)?;
             write_json(&manifest_path, &manifest)?;
-            recover_mount_with_io_upgrade(&manifest, true, &mut |program: &str, args: &[&str]| {
-                bounded(program, args)
-            })?;
             if !dir.join("status.json").exists() {
                 write_json(&dir.join("status.json"), &Status::default())?;
             }
-            write_launch_daemon(target)?;
+            let refresh_result = recover_mount_with_io_upgrade(
+                &manifest,
+                true,
+                &mut |program: &str, args: &[&str]| bounded(program, args),
+            );
+            let daemon_result = write_launch_daemon(target);
+            refresh_result?;
+            daemon_result?;
             write_version(target)
         }
         "remove" => {
@@ -1247,12 +1379,14 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             if now < status.retry_after {
                 return Ok(());
             }
-            let result = recover_mount(&manifest, |program, args| {
-                if matches!(program, "/bin/cat" | "/usr/bin/stat") {
-                    bounded_as_user(program, args, manifest.execution_uid)
-                } else {
-                    bounded(program, args)
-                }
+            let result = ensure_source_storage_route(&manifest.source).and_then(|()| {
+                recover_mount(&manifest, |program, args| {
+                    if matches!(program, "/bin/cat" | "/usr/bin/stat") {
+                        bounded_as_user(program, args, manifest.execution_uid)
+                    } else {
+                        bounded(program, args)
+                    }
+                })
             });
             match &result {
                 Ok(MountRefresh::IoUpgradeDeferred) => {
@@ -1284,20 +1418,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn direct_route_reconciliation_only_targets_ipv4_nfs_sources() {
+        assert_eq!(
+            nfs_source_ipv4_host("192.0.2.5:/srv/macluster-storage"),
+            Some("192.0.2.5")
+        );
+        assert_eq!(
+            nfs_source_ipv4_host("nas-192-0-2-5:/srv/macluster-storage"),
+            None
+        );
+        assert_eq!(nfs_source_ipv4_host("[2001:db8::5]:/data"), None);
+        assert_eq!(nfs_source_ipv4_host("192.0.2.5:"), None);
+    }
+
+    #[test]
     fn managed_nfs_mounts_use_stable_io_options_after_a_network_change() {
         let options = NFS_MOUNT_OPTIONS.split(',').collect::<Vec<_>>();
 
         assert!(options.contains(&"soft"), "{NFS_MOUNT_OPTIONS}");
+        assert!(options.contains(&"locallocks"), "{NFS_MOUNT_OPTIONS}");
         assert!(options.contains(&"intr"), "{NFS_MOUNT_OPTIONS}");
         assert!(options.contains(&"timeo=100"), "{NFS_MOUNT_OPTIONS}");
         assert!(options.contains(&"retrans=5"), "{NFS_MOUNT_OPTIONS}");
-        assert!(options.contains(&"rsize=1048576"), "{NFS_MOUNT_OPTIONS}");
+        assert!(options.contains(&"rsize=65536"), "{NFS_MOUNT_OPTIONS}");
         assert!(options.contains(&"wsize=65536"), "{NFS_MOUNT_OPTIONS}");
-        assert!(options.contains(&"readahead=16"), "{NFS_MOUNT_OPTIONS}");
+        assert!(options.contains(&"readahead=32"), "{NFS_MOUNT_OPTIONS}");
     }
 
     #[test]
-    fn oversized_readahead_is_refreshed_without_reducing_the_read_block_size() {
+    fn undersized_readahead_is_refreshed_without_changing_the_read_block_size() {
         let target = Path::new("/Volumes/wdisk");
         let mount_output = |parameters: &str| {
             format!(
@@ -1306,17 +1455,73 @@ mod tests {
             )
         };
 
-        assert!(nfs_mount_needs_io_upgrade(
+        assert!(!nfs_mount_needs_io_upgrade(
             &mount_output(
-                "vers=3,tcp,soft,intr,timeo=100,retrans=5,rsize=1048576,wsize=65536,readahead=128"
+                "vers=3,tcp,soft,locallocks,intr,timeo=100,retrans=5,rsize=65536,wsize=65536,readahead=32"
             ),
             target,
+            NfsMountProfile::LowLatency,
+        ));
+        assert!(nfs_mount_needs_io_upgrade(
+            &mount_output(
+                "vers=3,tcp,soft,locallocks,intr,timeo=100,retrans=5,rsize=1048576,wsize=65536,readahead=8"
+            ),
+            target,
+            NfsMountProfile::LowLatency,
+        ));
+        assert!(nfs_mount_needs_io_upgrade(
+            &mount_output(
+                "vers=3,tcp,soft,locallocks,intr,timeo=100,retrans=5,rsize=65536,wsize=65536,readahead=128"
+            ),
+            target,
+            NfsMountProfile::LowLatency,
+        ));
+    }
+
+    #[test]
+    fn bulk_profile_requires_hard_retries_and_bounds_the_request_window() {
+        let target = Path::new("/Volumes/wdisk");
+        let mount_output = |parameters: &str| {
+            format!(
+                "{} from 192.0.2.5:/data\n  -- Current mount parameters:\n     {parameters}\n  Status flags: 0x0\n",
+                target.display()
+            )
+        };
+
+        assert!(nfs_mount_needs_io_upgrade(
+            &mount_output(
+                "vers=3,tcp,soft,locallocks,intr,timeo=100,retrans=5,rsize=65536,wsize=65536,readahead=32"
+            ),
+            target,
+            NfsMountProfile::Bulk,
+        ));
+        assert!(nfs_mount_needs_io_upgrade(
+            &mount_output(
+                "vers=3,tcp,soft,locallocks,intr,timeo=100,retrans=5,rsize=1048576,wsize=1048576,readahead=64"
+            ),
+            target,
+            NfsMountProfile::Bulk,
         ));
         assert!(!nfs_mount_needs_io_upgrade(
             &mount_output(
-                "vers=3,tcp,soft,intr,timeo=100,retrans=5,rsize=1048576,wsize=65536,readahead=16"
+                "vers=3,tcp,hard,locallocks,intr,timeo=100,retrans=10,rsize=262144,wsize=262144,readahead=32"
             ),
             target,
+            NfsMountProfile::Bulk,
+        ));
+        assert!(!nfs_mount_needs_io_upgrade(
+            &mount_output(
+                "vers=3,tcp,hard,locallocks,intr,timeo=100,readahead=32,rsize=65536,wsize=65536"
+            ),
+            target,
+            NfsMountProfile::Bulk,
+        ));
+        assert!(nfs_mount_needs_io_upgrade(
+            &mount_output(
+                "vers=3,tcp,hard,locallocks,intr,timeo=100,retrans=10,rsize=1048576,wsize=1048576,readahead=32"
+            ),
+            target,
+            NfsMountProfile::Bulk,
         ));
     }
 
@@ -1413,6 +1618,7 @@ mod tests {
             uuid: "00000000-0000-4000-8000-000000000001".into(),
             execution_uid: 501,
             allow_existing_contents: true,
+            profile: NfsMountProfile::LowLatency,
         };
         assert!(
             install_manifest_matches_endpoint(
@@ -1508,8 +1714,17 @@ mod tests {
         let marker = version_marker_path(target);
         assert_eq!(marker, directory(target).join("version"));
         let version = helper_version();
-        assert_eq!(version, SERVICE_VERSION);
-        assert_eq!(version, "nfs-recovery-23");
+        let prefix = format!("{SERVICE_VERSION}-p");
+        assert!(version.starts_with(&prefix));
+        assert_eq!(version.len(), prefix.len() + 12);
+        assert_eq!(
+            helper_version_for_policy("soft", "hard,rsize=262144"),
+            helper_version_for_policy("soft", "hard,rsize=262144")
+        );
+        assert_ne!(
+            helper_version_for_policy("soft", "hard,rsize=262144"),
+            helper_version_for_policy("soft", "hard,rsize=1048576")
+        );
     }
 
     #[test]
@@ -1525,6 +1740,7 @@ mod tests {
             uuid: Id128::random().to_string(),
             execution_uid: 501,
             allow_existing_contents: false,
+            profile: NfsMountProfile::LowLatency,
         };
         let mut mounted = true;
         let mut parameters = "vers=3,tcp,rsize=8192,wsize=8192,readahead=16";
@@ -1563,7 +1779,7 @@ mod tests {
                     );
                     mounts += 1;
                     mounted = true;
-                    parameters = "vers=3,tcp,soft,intr,timeo=100,retrans=5,rsize=1048576,wsize=65536,readahead=16";
+                    parameters = "vers=3,tcp,soft,locallocks,intr,timeo=100,retrans=5,rsize=65536,wsize=65536,readahead=32";
                     Ok(String::new())
                 }
             }
@@ -1596,9 +1812,10 @@ mod tests {
             uuid: Id128::random().to_string(),
             execution_uid: 501,
             allow_existing_contents: false,
+            profile: NfsMountProfile::LowLatency,
         };
         let mut mounted = true;
-        let mut parameters = "vers=3,tcp,hard,intr,timeo=10,rsize=65536,wsize=65536,readahead=128";
+        let mut parameters = "vers=3,tcp,hard,intr,timeo=10,rsize=65536,wsize=65536,readahead=32";
         let mut unmounts = 0;
 
         let outcome =
@@ -1620,7 +1837,7 @@ mod tests {
                         Ok(String::new())
                     } else {
                         mounted = true;
-                        parameters = "vers=3,tcp,soft,intr,timeo=100,retrans=5,rsize=1048576,wsize=65536,readahead=16";
+                        parameters = "vers=3,tcp,soft,locallocks,intr,timeo=100,retrans=5,rsize=65536,wsize=65536,readahead=32";
                         Ok(String::new())
                     }
                 }
@@ -1647,6 +1864,7 @@ mod tests {
             uuid: Id128::random().to_string(),
             execution_uid: 501,
             allow_existing_contents: false,
+            profile: NfsMountProfile::LowLatency,
         };
         let mut mounted = true;
         let mut parameters = "vers=3,tcp,rsize=8192,wsize=8192,readahead=16";
@@ -1674,7 +1892,7 @@ mod tests {
                     mounted = true;
                     // The macOS NFS client negotiates a lower effective block
                     // size than the 64 KiB value requested by macluster.
-                    parameters = "vers=3,tcp,soft,intr,timeo=100,retrans=5,rsize=32768,wsize=32768,readahead=16";
+                    parameters = "vers=3,tcp,soft,locallocks,intr,timeo=100,retrans=5,rsize=32768,wsize=32768,readahead=32";
                     Ok(String::new())
                 }
                 "/usr/bin/lockf" => panic!("unexpected lockf operation: {args:?}"),
@@ -1683,7 +1901,7 @@ mod tests {
         };
 
         let first = recover_mount_with_io_upgrade(&manifest, true, &mut execute).unwrap();
-        let second = recover_mount_with_io_upgrade(&manifest, true, &mut execute).unwrap();
+        let second = recover_mount_with_io_upgrade(&manifest, false, &mut execute).unwrap();
         drop(execute);
 
         assert_eq!(first, MountRefresh::Refreshed);
@@ -1706,6 +1924,7 @@ mod tests {
             uuid: Id128::random().to_string(),
             execution_uid: 501,
             allow_existing_contents: false,
+            profile: NfsMountProfile::LowLatency,
         };
         let mut unmount_attempts = 0;
         let mut mount_attempts = 0;
@@ -1754,6 +1973,7 @@ mod tests {
             &target,
             false,
             true,
+            NfsMountProfile::LowLatency,
             &mut |program, _args| match program {
                 "/sbin/mount" => Ok(format!("{source} on {} (nfs)\n", target.display())),
                 "/usr/bin/nfsstat" => Ok(format!(
@@ -1774,6 +1994,38 @@ mod tests {
     }
 
     #[test]
+    fn refresh_does_not_remount_a_mount_that_already_matches_its_policy() {
+        let target = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("nfs-healthy-refresh-{}", Id128::random()));
+        fs::create_dir(&target).unwrap();
+        let source = "192.0.2.5:/srv/data";
+
+        let result = refresh_if_not_responding(
+            source,
+            &target,
+            false,
+            true,
+            NfsMountProfile::Bulk,
+            &mut |program, _args| match program {
+                "/sbin/mount" => Ok(format!("{source} on {} (nfs)\n", target.display())),
+                "/usr/bin/nfsstat" => Ok(format!(
+                    "{} from {source}\n  -- Current mount parameters:\n     vers=3,tcp,hard,locallocks,intr,timeo=100,retrans=10,rsize=262144,wsize=262144,readahead=32\n  Status flags: 0x0\n",
+                    target.display()
+                )),
+                "/usr/bin/lockf" => {
+                    panic!("a healthy matching mount must not be unmounted or remounted")
+                }
+                _ => panic!("unexpected command {program}"),
+            },
+        );
+
+        assert_eq!(result.unwrap(), MountRefresh::NoChange);
+        fs::remove_dir(target).unwrap();
+    }
+
+    #[test]
     fn helper_install_does_not_block_on_a_busy_legacy_mount_upgrade() {
         let target = std::env::temp_dir()
             .canonicalize()
@@ -1787,6 +2039,7 @@ mod tests {
             &target,
             false,
             false,
+            NfsMountProfile::LowLatency,
             &mut |program, _args| match program {
                 "/sbin/mount" => Ok(format!("{source} on {} (nfs)\n", target.display())),
                 "/usr/bin/nfsstat" => Ok(format!(
@@ -1816,6 +2069,7 @@ mod tests {
             uuid: Id128::random().to_string(),
             execution_uid: 501,
             allow_existing_contents: false,
+            profile: NfsMountProfile::LowLatency,
         };
 
         let result = recover_mount(&manifest, |program, _args| match program {
@@ -1859,6 +2113,7 @@ mod tests {
             uuid: Id128::random().to_string(),
             execution_uid: 501,
             allow_existing_contents: false,
+            profile: NfsMountProfile::LowLatency,
         };
 
         recover_mount(&manifest, |program, _args| match program {
@@ -1868,7 +2123,7 @@ mod tests {
                 target.display()
             )),
             "/usr/bin/nfsstat" => Ok(format!(
-                "{} from {}\n  -- Current mount parameters:\n     vers=3,tcp,soft,intr,timeo=100,retrans=5,rsize=1048576,wsize=65536,readahead=16\n  Status flags: 0x0\n",
+                "{} from {}\n  -- Current mount parameters:\n     vers=3,tcp,soft,locallocks,intr,timeo=100,retrans=5,rsize=65536,wsize=65536,readahead=32\n  Status flags: 0x0\n",
                 target.display(),
                 manifest.source
             )),
@@ -1912,7 +2167,14 @@ mod tests {
             }
         };
 
-        ensure_mount(source, &target, false, &mut execute).unwrap();
+        ensure_mount(
+            source,
+            &target,
+            false,
+            NfsMountProfile::LowLatency,
+            &mut execute,
+        )
+        .unwrap();
         drop(execute);
         fs::remove_dir(target).unwrap();
     }
@@ -1925,12 +2187,14 @@ mod tests {
             "00000000-0000-4000-8000-000000000001",
             Some(501),
             true,
+            NfsMountProfile::LowLatency,
         );
         assert!(script.contains(concat!(
             "/Library/PrivilegedHelperTools/org.macluster.macluster",
             "' internal nfs-recovery refresh"
         )));
         assert!(script.contains("internal nfs-recovery refresh"));
+        assert!(script.contains(" overlay 'low-latency'"));
         assert!(script.contains("00000000-0000-4000-8000-000000000001"));
         assert!(!script.contains("macluster.next"));
         let syntax = std::process::Command::new("/bin/sh")
@@ -1952,11 +2216,13 @@ mod tests {
             "00000000-0000-4000-8000-000000000001",
             Some(501),
             false,
+            NfsMountProfile::LowLatency,
         );
 
         assert!(script.contains(
             "internal nfs-recovery install '192.0.2.1:/tools' '/Users/Shared/tools' '00000000-0000-4000-8000-000000000001' 501"
         ));
+        assert!(script.contains("501 strict 'low-latency'"));
         assert!(script.contains("/bin/rm -f"));
         assert!(script.contains("/macluster.next"));
         assert!(!script.contains("/bin/cat"));
@@ -1972,7 +2238,7 @@ mod tests {
     }
 
     #[test]
-    fn refresh_tracks_source_migration_but_refuses_share_identity_changes() {
+    fn refresh_replaces_a_previous_cluster_manifest_for_the_same_target() {
         let target = Path::new("/Users/Shared/tools");
         let old = Manifest {
             source: "192.0.2.1:/tools".into(),
@@ -1980,6 +2246,7 @@ mod tests {
             uuid: "00000000-0000-4000-8000-000000000001".into(),
             execution_uid: 501,
             allow_existing_contents: false,
+            profile: NfsMountProfile::LowLatency,
         };
         let refreshed = refreshed_manifest(
             Some(old.clone()),
@@ -1988,17 +2255,41 @@ mod tests {
             "00000000-0000-4000-8000-000000000001",
             501,
             false,
+            NfsMountProfile::LowLatency,
         )
         .unwrap();
         assert_eq!(refreshed.source, "192.0.2.3:/tools");
+        let replaced = refreshed_manifest(
+            Some(old.clone()),
+            "192.0.2.1:/tools",
+            target,
+            "00000000-0000-4000-8000-000000000002",
+            501,
+            false,
+            NfsMountProfile::LowLatency,
+        )
+        .unwrap();
+        assert_eq!(replaced.uuid, "00000000-0000-4000-8000-000000000002");
+        let moved = refreshed_manifest(
+            Some(old.clone()),
+            "192.0.2.9:/tools",
+            target,
+            "00000000-0000-4000-8000-000000000002",
+            501,
+            false,
+            NfsMountProfile::LowLatency,
+        )
+        .unwrap();
+        assert_eq!(moved.source, "192.0.2.9:/tools");
         assert!(
             refreshed_manifest(
                 Some(old),
-                "192.0.2.1:/tools",
-                target,
+                "192.0.2.9:/tools",
+                Path::new("/Users/Shared/other"),
                 "00000000-0000-4000-8000-000000000002",
                 501,
                 false,
+                NfsMountProfile::LowLatency,
             )
             .is_err()
         );
@@ -2130,6 +2421,7 @@ mod tests {
             uuid: Id128::random().to_string(),
             execution_uid: 501,
             allow_existing_contents: false,
+            profile: NfsMountProfile::LowLatency,
         };
         let mut mounted = false;
         let mut network_ready = false;
@@ -2208,6 +2500,7 @@ mod tests {
             uuid: Id128::random().to_string(),
             execution_uid: unsafe { libc::geteuid() as u32 },
             allow_existing_contents: false,
+            profile: NfsMountProfile::LowLatency,
         };
         let mut mounted = false;
         let mut mount_attempts = 0;
@@ -2273,24 +2566,25 @@ mod tests {
             uuid: Id128::random().to_string(),
             execution_uid: unsafe { libc::geteuid() as u32 },
             allow_existing_contents: true,
+            profile: NfsMountProfile::LowLatency,
         };
         let mut mount_attempts = 0;
-        let error =
-            ensure_mount(
-                &manifest.source,
-                &target,
-                true,
-                &mut |program, _args| match program {
-                    "/sbin/mount" => Ok(String::new()),
-                    "/usr/bin/lockf" => {
-                        mount_attempts += 1;
-                        Err("mount_nfs: Resource busy".into())
-                    }
-                    "/usr/sbin/lsof" => Ok(String::new()),
-                    _ => panic!("unexpected command {program}"),
-                },
-            )
-            .expect_err("recovery must not replace a mountpoint containing local files");
+        let error = ensure_mount(
+            &manifest.source,
+            &target,
+            true,
+            NfsMountProfile::LowLatency,
+            &mut |program, _args| match program {
+                "/sbin/mount" => Ok(String::new()),
+                "/usr/bin/lockf" => {
+                    mount_attempts += 1;
+                    Err("mount_nfs: Resource busy".into())
+                }
+                "/usr/sbin/lsof" => Ok(String::new()),
+                _ => panic!("unexpected command {program}"),
+            },
+        )
+        .expect_err("recovery must not replace a mountpoint containing local files");
 
         assert!(error.contains("contains local files"), "{error}");
         assert_eq!(mount_attempts, 1);
@@ -2315,6 +2609,7 @@ mod tests {
             source,
             &target,
             false,
+            NfsMountProfile::LowLatency,
             &mut |program, _args| match program {
                 "/sbin/mount" => Ok(String::new()),
                 "/usr/bin/lockf" => {
@@ -2351,6 +2646,7 @@ mod tests {
             source,
             &target,
             false,
+            NfsMountProfile::LowLatency,
             &mut |program, _args| match program {
                 "/sbin/mount" => {
                     mount_checks += 1;
@@ -2419,6 +2715,7 @@ mod tests {
             uuid: Id128::random().to_string(),
             execution_uid: 501,
             allow_existing_contents: true,
+            profile: NfsMountProfile::LowLatency,
         };
         let mut mounted = true;
         let mut unmounts = 0;
@@ -2475,6 +2772,39 @@ mod tests {
     }
 
     #[test]
+    fn bulk_hard_mount_is_not_force_recycled_during_a_transient_disconnect() {
+        let target = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("nfs-hard-unresponsive-{}", Id128::random()));
+        fs::create_dir(&target).unwrap();
+        let manifest = Manifest {
+            source: "192.0.2.5:/srv/storage".into(),
+            target: target.clone(),
+            uuid: Id128::random().to_string(),
+            execution_uid: 501,
+            allow_existing_contents: false,
+            profile: NfsMountProfile::Bulk,
+        };
+        let result = recover_mount(&manifest, |program, _args| match program {
+            "/sbin/mount" => Ok(format!(
+                "{} on {} (nfs)\n",
+                manifest.source,
+                manifest.target.display()
+            )),
+            "/usr/bin/nfsstat" => Ok(format!(
+                "{} from {}\n  -- Current mount parameters:\n     tcp,hard,intr,rsize=262144,wsize=262144,readahead=32\n  Status flags: 0x2,not responding\n",
+                manifest.target.display(),
+                manifest.source
+            )),
+            _ => panic!("transient hard-mount recovery must not run {program}"),
+        });
+
+        assert_eq!(result.unwrap(), MountRefresh::NoChange);
+        fs::remove_dir(target).unwrap();
+    }
+
+    #[test]
     fn healthy_recovery_does_not_read_markers_or_recycle_the_mount() {
         let target = std::env::temp_dir()
             .canonicalize()
@@ -2487,6 +2817,7 @@ mod tests {
             uuid: Id128::random().to_string(),
             execution_uid: 501,
             allow_existing_contents: true,
+            profile: NfsMountProfile::LowLatency,
         };
         let mut mounted = true;
         let mut unmounts = 0;
@@ -2544,6 +2875,7 @@ mod tests {
             uuid: Id128::random().to_string(),
             execution_uid: 501,
             allow_existing_contents: false,
+            profile: NfsMountProfile::LowLatency,
         };
         let mut calls = 0;
         let result = recover_mount(&manifest, |program, _| {

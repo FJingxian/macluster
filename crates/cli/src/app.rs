@@ -1523,6 +1523,17 @@ fn should_preflight_agent_update(command: &str, args: &[String]) -> bool {
     {
         return false;
     }
+    // Enrollment validates the candidate Agent directly and refreshes the
+    // unified helper as part of that same setup. A separate cluster-wide
+    // preflight adds SSH round trips and can interrupt enrollment with an
+    // unrelated stale Agent on another node.
+    if command == "node"
+        && args
+            .first()
+            .is_some_and(|arg| matches!(arg.as_str(), "-a" | "--add"))
+    {
+        return false;
+    }
     if command == "node" && args.first().is_some_and(|arg| arg == "--failed") {
         return false;
     }
@@ -9997,7 +10008,7 @@ share_uuid = "00000000-0000-4000-8000-000000000005"
                 ]
             ));
         }
-        assert!(should_preflight_agent_update(
+        assert!(!should_preflight_agent_update(
             "node",
             &["-a".into(), "operator@192.0.2.20".into()]
         ));

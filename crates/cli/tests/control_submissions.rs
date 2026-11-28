@@ -247,7 +247,11 @@ fn submit(
         api,
         listener,
         binding,
-        ControlCommand::Submit { request_id, spec },
+        ControlCommand::Submit {
+            request_id,
+            spec,
+            inline_snapshot: None,
+        },
     )
 }
 

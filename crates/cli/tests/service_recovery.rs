@@ -88,7 +88,11 @@ fn submit_request(request_id: RequestId, spec: JobSpec) -> ControlRequest {
     ControlRequest {
         request_id: RequestId::random(),
         expected_generation: Some(5),
-        command: ControlCommand::Submit { request_id, spec },
+        command: ControlCommand::Submit {
+            request_id,
+            spec,
+            inline_snapshot: None,
+        },
     }
 }
 

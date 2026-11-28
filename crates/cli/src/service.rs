@@ -559,20 +559,9 @@ impl<L: ServiceLauncher> ServiceManager<L> {
         }
         let storage = ReadOnlyJobStore::open(self.binding.state_dir())
             .map_err(|error| ServiceLifecycleError::CannotVerifyActiveJobs(error.to_string()))?;
-        let jobs = storage
-            .list_jobs(None)
-            .map_err(|error| ServiceLifecycleError::CannotVerifyActiveJobs(error.to_string()))?;
-        Ok(jobs
-            .iter()
-            .filter(|job| {
-                matches!(
-                    job.state,
-                    macluster_protocol::types::JobState::Starting
-                        | macluster_protocol::types::JobState::Running
-                        | macluster_protocol::types::JobState::Cancelling
-                )
-            })
-            .count())
+        storage
+            .count_active_jobs()
+            .map_err(|error| ServiceLifecycleError::CannotVerifyActiveJobs(error.to_string()))
     }
 
     fn plist_targets_build(&self, digest: &str) -> Result<bool, ServiceLifecycleError> {

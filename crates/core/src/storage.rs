@@ -199,6 +199,18 @@ impl ReadOnlyJobStore {
             .collect()
     }
 
+    pub fn count_active_jobs(&self) -> Result<usize, SubmitError> {
+        let count = self
+            .connection
+            .query_text(
+                "SELECT COUNT(*) FROM jobs WHERE state IN ('STARTING','RUNNING','CANCELLING')",
+                None,
+            )?
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        Ok(count)
+    }
+
     /// Read one bounded page without materializing the full job history.
     pub fn list_jobs_page(
         &self,

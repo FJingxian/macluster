@@ -65,7 +65,8 @@ fn execute_namespaced_job(config: &Path, state: &Path, spec: JobSpec) {
                 controller,
                 start_token: token,
                 job_id: 1,
-                spec: spec.clone()
+                spec: spec.clone(),
+                inline_snapshot_hex: None,
             }
         ),
         ResponseBody::Started(_)
@@ -95,7 +96,8 @@ fn execute_namespaced_job(config: &Path, state: &Path, spec: JobSpec) {
                 controller,
                 start_token: token,
                 job_id: 1,
-                spec
+                spec,
+                inline_snapshot_hex: None,
             }
         ),
         ResponseBody::Started(_)

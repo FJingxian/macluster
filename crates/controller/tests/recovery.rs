@@ -112,6 +112,7 @@ impl NodeTransport for FakeTransport {
                 start_token,
                 job_id,
                 spec,
+                inline_snapshot_hex: _,
             } => {
                 if let Some(existing) = state.jobs.get(node_id.as_str()) {
                     if existing.start_token == start_token && existing.job_id == job_id {

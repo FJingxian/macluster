@@ -156,7 +156,8 @@ impl Fixture {
                     controller,
                     start_token: StartToken::random(),
                     job_id: 1,
-                    spec
+                    spec,
+                    inline_snapshot_hex: None,
                 }
             ),
             Ok(ResponseBody::Started(_))

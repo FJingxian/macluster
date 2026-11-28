@@ -21,8 +21,12 @@ pub const VERBOSE_TASK_LOG_FILES: &[&str] = &["monitor.log", "resources.jsonl", 
 pub const ACTIVE_ENV_PREFIX_ENV: &str = "MCLUSTER_INTERNAL_ACTIVE_ENV_PREFIX";
 /// Internal JobSpec value naming a shared Cargo home used to seed the node-local cache.
 pub const CARGO_HOME_SEED_ENV: &str = "MCLUSTER_INTERNAL_CARGO_HOME_SEED";
+/// Internal JobSpec value naming a shared pip cache used to seed the node-local cache.
+pub const PIP_CACHE_SEED_ENV: &str = "MCLUSTER_INTERNAL_PIP_CACHE_SEED";
 /// Internal JobSpec marker enabling bounded cleanup of node-local build caches.
 pub const BUILD_CACHE_MAINTENANCE_ENV: &str = "MCLUSTER_INTERNAL_BUILD_CACHE_MAINTENANCE";
+/// Node-local temporary directory injected by the compute Agent for staged output.
+pub const NODE_LOCAL_TMPDIR_ENV: &str = "MCLUSTER_INTERNAL_NODE_LOCAL_TMPDIR";
 pub const NAMESPACED_JOBS_FEATURE: &str = "agent.namespaced-jobs.v1";
 pub const STORAGE_AGENT_RELAY_FEATURE: &str = "storage.agent-relay.v1";
 
@@ -89,6 +93,7 @@ pub struct SnapshotRef {
 }
 
 pub const SNAPSHOT_UPLOAD_CHUNK_BYTES: usize = 512 * 1024;
+pub const MAX_INLINE_JOB_SNAPSHOT_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SnapshotUpload {
@@ -767,6 +772,8 @@ pub enum Operation {
         start_token: StartToken,
         job_id: u64,
         spec: JobSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline_snapshot_hex: Option<String>,
     },
     CancelJob {
         controller: ControllerEpoch,

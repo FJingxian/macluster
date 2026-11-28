@@ -12,6 +12,7 @@ use crate::{
 
 pub const CONTROL_PROTOCOL_VERSION: u16 = 2;
 pub const MAX_CONTROL_SNAPSHOT_CHUNK_BYTES: usize = 256 * 1024;
+pub const MAX_INLINE_SNAPSHOT_BYTES: usize = 64 * 1024;
 pub const MAX_CONTROL_JOB_PAGE: usize = 256;
 pub const MAX_CONTROL_COMPATIBILITY_NODES: usize = 128;
 pub const MAX_CONTROL_MONITOR_NODES: usize = 128;
@@ -20,6 +21,7 @@ pub const MAX_CONTROL_MONITOR_SUBSCRIPTION_NODES: usize = 4096;
 // terminals while bounding monitor frames and retained controller state.
 pub const MAX_MONITOR_PROCESS_ROWS: usize = 1024;
 pub const MULTI_ENTRY_CLIENT_FEATURE: &str = "multi-entry-client.v1";
+pub const INLINE_SNAPSHOT_FEATURE: &str = "submit.inline_snapshot.v1";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ClientDescriptor {
@@ -236,6 +238,8 @@ pub enum ControlCommand {
     Submit {
         request_id: RequestId,
         spec: JobSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline_snapshot: Option<Vec<u8>>,
     },
     LookupRequest {
         request_id: RequestId,

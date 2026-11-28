@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     env,
     ffi::{CStr, CString, OsStr, OsString},
     fs::{self, File, OpenOptions},
@@ -24,16 +24,17 @@ use macluster_protocol::{
     control::{
         AgentCompatibilityRecord, AgentCompatibilityState, AgentCompatibilityUpdate,
         ControlCommand, ControlError, ControlErrorCode, ControlPayload, ControllerHello,
-        ControllerLifecycle, FanControlPayload, HelloResponse, MAX_CONTROL_COMPATIBILITY_NODES,
-        MAX_CONTROL_SNAPSHOT_CHUNK_BYTES, NodeFanControlResult,
+        ControllerLifecycle, FanControlPayload, HelloResponse, INLINE_SNAPSHOT_FEATURE,
+        MAX_CONTROL_COMPATIBILITY_NODES, MAX_CONTROL_SNAPSHOT_CHUNK_BYTES,
+        MAX_INLINE_SNAPSHOT_BYTES, NodeFanControlResult,
     },
     framing::{MAX_SNAPSHOT_BYTES, sha256_hex, write_frame},
     identifiers::{Id128, NodeId, QueueName, RequestId, StartToken},
     types::{
-        ACTIVE_ENV_PREFIX_ENV, BUILD_CACHE_MAINTENANCE_ENV, EXPLICIT_TASK_PATH_ENV, FanPolicy,
-        INTERACTIVE_PTY_FEATURE, JobMode, JobRecord, JobSpec, JobState, METRICS_FAN_SPEED_FEATURE,
-        MetricSnapshot, PROTOCOL_VERSION, SnapshotRef, VERBOSE_TASK_LOG_ENV,
-        VERBOSE_TASK_LOG_ROOT_ENV,
+        ACTIVE_ENV_PREFIX_ENV, BUILD_CACHE_MAINTENANCE_ENV, CARGO_HOME_SEED_ENV,
+        EXPLICIT_TASK_PATH_ENV, FanPolicy, INTERACTIVE_PTY_FEATURE, JobMode, JobRecord, JobSpec,
+        JobState, METRICS_FAN_SPEED_FEATURE, MetricSnapshot, PIP_CACHE_SEED_ENV, PROTOCOL_VERSION,
+        SnapshotRef, VERBOSE_TASK_LOG_ENV, VERBOSE_TASK_LOG_ROOT_ENV,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -1098,49 +1099,27 @@ fn remote_submit(
     let request_id = options
         .request_id
         .unwrap_or_else(|| RequestId(Id128::random()));
-    if !script.is_empty() {
+    let inline_snapshot = if !script.is_empty() {
         let expected = snapshot_reference(&script)?;
         spec.snapshot = Some(expected.clone());
-        let upload_id = Id128::random();
-        match remote
-            .client
-            .request(ControlCommand::BeginSnapshot {
-                upload_id,
-                size_bytes: expected.size_bytes,
-                sha256: expected.sha256.clone(),
-            })
-            .map_err(|error| (1, error.to_string()))?
+        if script.len() <= MAX_INLINE_SNAPSHOT_BYTES
+            && controller_supports_inline_snapshot(remote.client.hello())
         {
-            ControlPayload::SnapshotProgress { offset: 0 } => {}
-            _ => return Err((1, "Controller returned an invalid snapshot response".into())),
+            Some(script.clone())
+        } else {
+            upload_snapshot_chunks(&mut remote.client, &expected, &script)?;
+            None
         }
-        let mut offset = 0_u64;
-        for bytes in script.chunks(MAX_CONTROL_SNAPSHOT_CHUNK_BYTES) {
-            let payload = remote
-                .client
-                .request(ControlCommand::PutSnapshotChunk {
-                    upload_id,
-                    offset,
-                    bytes: bytes.to_vec(),
-                })
-                .map_err(|error| (1, error.to_string()))?;
-            offset += bytes.len() as u64;
-            if payload != (ControlPayload::SnapshotProgress { offset }) {
-                return Err((1, "Controller returned an invalid snapshot offset".into()));
-            }
-        }
-        if remote
-            .client
-            .request(ControlCommand::FinishSnapshot { upload_id })
-            .map_err(|error| (1, error.to_string()))?
-            != ControlPayload::SnapshotFinished(expected)
-        {
-            return Err((1, "Controller staged a different script snapshot".into()));
-        }
-    }
+    } else {
+        None
+    };
     let record = match remote
         .client
-        .request(ControlCommand::Submit { request_id, spec })
+        .request(ControlCommand::Submit {
+            request_id,
+            spec,
+            inline_snapshot,
+        })
         .map_err(|error| (1, error.to_string()))?
     {
         ControlPayload::Submission(record) => record,
@@ -1951,11 +1930,13 @@ fn preflight_agent_update_with_compatibility(
         );
     }
     // The controller's build cache cannot see a stale/partial executable at a
-    // managed path whose directory hash is current. Reuse the short-lived
-    // local validation cache to also verify runtime capabilities before a job
-    // can be admitted to a queue that no worker can service.
+    // managed path whose directory hash is current. For non-submit commands,
+    // also validate runtime capabilities locally; on the hot `msub` path, trust
+    // the controller's fresh compatibility cache so submissions do not stall
+    // on synchronous SSH capability probes every 60 seconds.
     let local_validation = match local_validation {
         Some(validation) => validation,
+        None if command == "submit" => crate::node_admin::AgentBuildCompatibility::default(),
         None => {
             crate::node_admin::configured_agent_build_compatibility_cached_with_age(
                 &config,
@@ -1982,6 +1963,9 @@ fn preflight_agent_update_with_compatibility(
     probe_candidates.extend(helper_pending_nodes.iter().cloned());
     if recovery_pending {
         probe_candidates.extend(config.nodes.keys().cloned());
+    }
+    if command == "submit" && !recovery_pending && !probe_candidates.is_empty() {
+        filter_confirmed_offline_probe_candidates(&config, &state_dir, &mut probe_candidates);
     }
     let mut reachable_nodes =
         crate::node_admin::reachable_configured_node_ids(&config, &probe_candidates);
@@ -2282,6 +2266,7 @@ fn query_controller_agent_compatibility(
     if records.len() != node_ids.len() {
         return None;
     }
+    let confirmed_offline = confirmed_offline_node_ids(config, state_dir);
     let mut compatibility = crate::node_admin::AgentBuildCompatibility::default();
     let mut expected = node_ids
         .into_iter()
@@ -2294,6 +2279,16 @@ fn query_controller_agent_compatibility(
     {
         if !expected.remove(&node_id) {
             return None;
+        }
+        if confirmed_offline.contains(node_id.as_str())
+            && (matches!(
+                state,
+                AgentCompatibilityState::Stale | AgentCompatibilityState::Unknown
+            ) || age_ms.is_none()
+                || age_ms.is_some_and(|age| age >= 60_000))
+        {
+            compatibility.unknown.push(node_id.to_string());
+            continue;
         }
         if !matches!(state, AgentCompatibilityState::Stale)
             && (age_ms.is_none() || age_ms.is_some_and(|age| age >= 60_000))
@@ -2616,7 +2611,7 @@ fn submit(
             format!("cluster config/state directory binding failed: {error}"),
         )
     })?;
-    let storage = Storage::open(&state_root).map_err(operation_error)?;
+    let mut storage: Option<Storage> = None;
 
     let requested_id = cli_options.request_id;
     let (request_id, mut spec, script, config, loaded_from_cache) = if let Some(request_id) =
@@ -2719,13 +2714,17 @@ fn submit(
     let record = if let Some(controller) = &mut online {
         submit_online(controller, request_id, spec, &script)?
     } else {
+        if storage.is_none() {
+            storage = Some(Storage::open(&state_root).map_err(operation_error)?);
+        }
+        let store = storage.as_ref().expect("storage initialized");
         if let Some(expected) = spec.snapshot.as_ref() {
-            let staged = storage.stage_snapshot(&script).map_err(operation_error)?;
+            let staged = store.stage_snapshot(&script).map_err(operation_error)?;
             if &staged != expected {
                 return Err((1, "script snapshot changed before local admission".into()));
             }
         }
-        storage
+        store
             .submit_once(request_id, spec)
             .map_err(operation_error)?
     };
@@ -2779,9 +2778,13 @@ fn submit(
     }
     if record.spec.mode == JobMode::Interactive {
         drop(maintenance);
+        if storage.is_none() {
+            storage = Some(Storage::open(&state_root).map_err(operation_error)?);
+        }
+        let store = storage.as_ref().expect("storage initialized");
         let config = config.expect("interactive config was validated before submission");
         return run_interactive_submission(
-            &storage,
+            store,
             record,
             &config,
             &config_file,
@@ -2799,68 +2802,90 @@ fn snapshot_reference(script: &[u8]) -> AppResult<SnapshotRef> {
     })
 }
 
+fn controller_supports_inline_snapshot(hello: &ControllerHello) -> bool {
+    hello
+        .capabilities
+        .iter()
+        .any(|capability| capability == INLINE_SNAPSHOT_FEATURE)
+}
+
+fn upload_snapshot_chunks(
+    client: &mut crate::control_client::ControlClient,
+    expected: &SnapshotRef,
+    script: &[u8],
+) -> AppResult<()> {
+    let upload_id = Id128::random();
+    let begin = client
+        .request(ControlCommand::BeginSnapshot {
+            upload_id,
+            size_bytes: expected.size_bytes,
+            sha256: expected.sha256.clone(),
+        })
+        .map_err(|error| (1, error.to_string()))?;
+    if !matches!(begin, ControlPayload::SnapshotProgress { offset: 0 }) {
+        return Err((
+            1,
+            "controller returned an invalid script upload response".into(),
+        ));
+    }
+    let mut offset = 0_u64;
+    for bytes in script.chunks(MAX_CONTROL_SNAPSHOT_CHUNK_BYTES) {
+        let payload = client
+            .request(ControlCommand::PutSnapshotChunk {
+                upload_id,
+                offset,
+                bytes: bytes.to_vec(),
+            })
+            .map_err(|error| (1, error.to_string()))?;
+        offset = offset.saturating_add(bytes.len() as u64);
+        if payload != (ControlPayload::SnapshotProgress { offset }) {
+            return Err((
+                1,
+                "controller returned an invalid script chunk offset".into(),
+            ));
+        }
+    }
+    match client
+        .request(ControlCommand::FinishSnapshot { upload_id })
+        .map_err(|error| (1, error.to_string()))?
+    {
+        ControlPayload::SnapshotFinished(staged) if staged == *expected => Ok(()),
+        ControlPayload::SnapshotFinished(_) => {
+            Err((1, "controller staged a different script snapshot".into()))
+        }
+        _ => Err((1, "controller returned an invalid script completion".into())),
+    }
+}
+
 fn submit_online(
     controller: &mut OnlineController,
     request_id: RequestId,
     spec: JobSpec,
     script: &[u8],
 ) -> AppResult<JobRecord> {
-    if let Some(expected) = spec.snapshot.as_ref() {
+    let inline_snapshot = if let Some(expected) = spec.snapshot.as_ref() {
         if snapshot_reference(script)? != *expected {
             return Err((
                 1,
                 "script snapshot digest does not match the submission".into(),
             ));
         }
-        let upload_id = Id128::random();
-        let begin = controller
-            .client
-            .request(ControlCommand::BeginSnapshot {
-                upload_id,
-                size_bytes: expected.size_bytes,
-                sha256: expected.sha256.clone(),
-            })
-            .map_err(|error| (1, error.to_string()))?;
-        if !matches!(begin, ControlPayload::SnapshotProgress { offset: 0 }) {
-            return Err((
-                1,
-                "controller returned an invalid script upload response".into(),
-            ));
-        }
-        let mut offset = 0_u64;
-        for bytes in script.chunks(MAX_CONTROL_SNAPSHOT_CHUNK_BYTES) {
-            let payload = controller
-                .client
-                .request(ControlCommand::PutSnapshotChunk {
-                    upload_id,
-                    offset,
-                    bytes: bytes.to_vec(),
-                })
-                .map_err(|error| (1, error.to_string()))?;
-            offset = offset.saturating_add(bytes.len() as u64);
-            if payload != (ControlPayload::SnapshotProgress { offset }) {
-                return Err((
-                    1,
-                    "controller returned an invalid script chunk offset".into(),
-                ));
-            }
-        }
-        match controller
-            .client
-            .request(ControlCommand::FinishSnapshot { upload_id })
-            .map_err(|error| (1, error.to_string()))?
+        if script.len() <= MAX_INLINE_SNAPSHOT_BYTES
+            && controller_supports_inline_snapshot(controller.client.hello())
         {
-            ControlPayload::SnapshotFinished(staged) if staged == *expected => {}
-            ControlPayload::SnapshotFinished(_) => {
-                return Err((1, "controller staged a different script snapshot".into()));
-            }
-            _ => return Err((1, "controller returned an invalid script completion".into())),
+            Some(script.to_vec())
+        } else {
+            upload_snapshot_chunks(&mut controller.client, expected, script)?;
+            None
         }
-    }
+    } else {
+        None
+    };
 
     match controller.client.request(ControlCommand::Submit {
         request_id,
         spec: spec.clone(),
+        inline_snapshot: inline_snapshot.clone(),
     }) {
         Ok(ControlPayload::Submission(record)) => Ok(record),
         Ok(_) => Err((
@@ -2900,22 +2925,37 @@ fn submit_online(
                     controller.client = retry_client;
                     Ok(record)
                 }
-                ControlPayload::Lookup(None) => match retry_client.request(ControlCommand::Submit {
-                    request_id,
-                    spec,
-                }) {
-                    Ok(ControlPayload::Submission(record)) => {
-                        controller.client = retry_client;
-                        Ok(record)
+                ControlPayload::Lookup(None) => {
+                    let retry_inline_snapshot = if inline_snapshot.is_some()
+                        && !controller_supports_inline_snapshot(retry_client.hello())
+                    {
+                        let expected = spec
+                            .snapshot
+                            .as_ref()
+                            .expect("inline snapshot always carries a snapshot reference");
+                        upload_snapshot_chunks(&mut retry_client, expected, script)?;
+                        None
+                    } else {
+                        inline_snapshot
+                    };
+                    match retry_client.request(ControlCommand::Submit {
+                        request_id,
+                        spec,
+                        inline_snapshot: retry_inline_snapshot,
+                    }) {
+                        Ok(ControlPayload::Submission(record)) => {
+                            controller.client = retry_client;
+                            Ok(record)
+                        }
+                        Ok(_) => Err((1, "controller returned an invalid retry response".into())),
+                        Err(error) => Err((
+                            1,
+                            format!(
+                                "submission result is still unknown after retry: {error}; query `mjob --request-id {request_id}` before submitting again"
+                            ),
+                        )),
                     }
-                    Ok(_) => Err((1, "controller returned an invalid retry response".into())),
-                    Err(error) => Err((
-                        1,
-                        format!(
-                            "submission result is still unknown after retry: {error}; query `mjob --request-id {request_id}` before submitting again"
-                        ),
-                    )),
-                },
+                }
                 _ => Err((1, "controller returned an invalid request lookup".into())),
             }
         }
@@ -3307,7 +3347,13 @@ fn build_submission(
     config: &ClusterConfig,
     options: &SubmitOptions,
 ) -> AppResult<(JobSpec, Vec<u8>)> {
-    let script = if options.interactive && options.script.is_none() && options.wrap.is_none() {
+    if options.stage_output && options.script.is_some() {
+        return Err((
+            2,
+            "--stage-output requires an inline command; script files and bare interactive shells are not supported".into(),
+        ));
+    }
+    let mut script = if options.interactive && options.script.is_none() && options.wrap.is_none() {
         Vec::new()
     } else if let Some(wrap) = &options.wrap {
         if wrap.contains('\0') {
@@ -3324,6 +3370,19 @@ fn build_submission(
         fs::read(path)
             .map_err(|error| (2, format!("cannot read script {}: {error}", path.display())))?
     };
+    let declarations = if options.wrap.is_none() && !script.is_empty() {
+        let header = String::from_utf8_lossy(&script);
+        parse_script_declarations(&header).map_err(cli_error)?
+    } else {
+        SubmitOptions::default()
+    };
+    let merged = merge_submit_options(declarations, options.clone());
+    if merged.stage_output && merged.wrap.is_none() {
+        return Err((
+            2,
+            "--stage-output requires an inline command; script files and bare interactive shells are not supported".into(),
+        ));
+    }
     if script.len() as u64 > MAX_SNAPSHOT_BYTES {
         return Err((2, "script exceeds the 8 MiB limit".into()));
     }
@@ -3332,14 +3391,6 @@ fn build_submission(
     {
         return Err((2, "script is empty".into()));
     }
-
-    let declarations = if options.wrap.is_none() && !script.is_empty() {
-        let header = String::from_utf8_lossy(&script);
-        parse_script_declarations(&header).map_err(cli_error)?
-    } else {
-        SubmitOptions::default()
-    };
-    let merged = merge_submit_options(declarations, options.clone());
     let queue = merged
         .queue
         .clone()
@@ -3463,6 +3514,12 @@ fn build_submission(
         validate_active_environment,
         allow_unused_build_metadata,
     )?;
+    if !task_script_uses_cargo_cache(&script, merged.interactive, &task_env) {
+        task_env.remove(CARGO_HOME_SEED_ENV);
+    }
+    if !task_script_uses_pip_cache(&script, merged.interactive) {
+        task_env.remove(PIP_CACHE_SEED_ENV);
+    }
     if task_script_uses_build_cache(&script, merged.interactive, &task_env) {
         task_env.insert(BUILD_CACHE_MAINTENANCE_ENV.into(), "1".into());
     } else {
@@ -3477,6 +3534,24 @@ fn build_submission(
     }
     let required_shares =
         required_named_shares(config, &cwd, &script, &task_env, &stdout_path, &stderr_path);
+    let auto_stage_output = !merged.stage_output
+        && should_auto_stage_output(
+            config,
+            &cwd,
+            &required_shares,
+            merged.wrap.as_deref(),
+            &submitter_cwd,
+        );
+    if merged.stage_output || auto_stage_output {
+        let wrap = merged
+            .wrap
+            .as_deref()
+            .expect("staged output only supports inline commands");
+        script = staged_output_script(wrap).into_bytes();
+    }
+    if script.len() as u64 > MAX_SNAPSHOT_BYTES {
+        return Err((2, "script exceeds the 8 MiB limit".into()));
+    }
     let spec = JobSpec {
         storage_namespace: Some(storage_namespace),
         required_shares: Some(required_shares),
@@ -3509,6 +3584,97 @@ fn build_submission(
         }
     }
     Ok((spec, script))
+}
+
+fn staged_output_script(wrap: &str) -> String {
+    let quoted_wrap = format!("'{}'", wrap.replace('\'', "'\"'\"'"));
+    format!(
+        r#"#!/bin/bash
+macluster_output_publish_root=$PWD
+macluster_output_base=${{MCLUSTER_LOCAL_TMPDIR:-${{TMPDIR:-/private/tmp}}}}
+if ! macluster_output_root=$(/usr/bin/mktemp -d "$macluster_output_base/macluster-output.XXXXXX"); then
+  printf 'macluster: node-local staging is unavailable under %s\n' "$macluster_output_base" >&2
+  exit 1
+fi
+export MCLUSTER_OUTPUT_DIR="$macluster_output_root"
+export MCLUSTER_STAGED_OUTPUT=1
+/bin/bash -c {quoted_wrap}
+status=$?
+if [ "$status" -eq 0 ]; then
+  shopt -s dotglob nullglob
+  macluster_output_entries=("$macluster_output_root"/*)
+  shopt -u dotglob nullglob
+  if [ "${{#macluster_output_entries[@]}}" -gt 0 ]; then
+    attempt=0
+    while ! /usr/bin/rsync -a "${{macluster_output_entries[@]}}" "$macluster_output_publish_root"/; do
+      attempt=$((attempt + 1))
+      if [ "$attempt" -ge 3 ]; then
+        status=1
+        break
+      fi
+      /bin/sleep 1
+    done
+  fi
+fi
+if [ "$status" -eq 0 ]; then
+  /bin/rm -rf "$macluster_output_root"
+else
+  printf 'macluster: staged output remains on %s at %s\n' "$MCLUSTER_NODE" "$macluster_output_root" >&2
+fi
+exit "$status"
+"#
+    )
+}
+
+fn should_auto_stage_output(
+    config: &ClusterConfig,
+    cwd: &Path,
+    required_shares: &[String],
+    wrap: Option<&str>,
+    submitter_cwd: &Path,
+) -> bool {
+    let Some(wrap) = wrap else {
+        return false;
+    };
+    let Some(cwd_owner) = storage_owner_for_shared_path(config, cwd) else {
+        return false;
+    };
+    let mut owners = BTreeSet::from([cwd_owner]);
+    for share_id in required_shares {
+        if let Some(share) = config.shares.get(share_id.as_str()) {
+            owners.insert(share.server.to_string());
+        }
+    }
+    owners.len() > 1 && !has_relative_existing_path_argument(submitter_cwd, wrap)
+}
+
+fn storage_owner_for_shared_path(config: &ClusterConfig, path: &Path) -> Option<String> {
+    if path.starts_with(&config.shared_root) {
+        return Some(config.storage_server.to_string());
+    }
+    config
+        .shares
+        .values()
+        .find(|share| path.starts_with(&share.mount_root) || path.starts_with(&share.source_root))
+        .map(|share| share.server.to_string())
+}
+
+fn has_relative_existing_path_argument(cwd: &Path, wrap: &str) -> bool {
+    let Ok(arguments) = tokenize_shell_words(wrap) else {
+        return true;
+    };
+    arguments.into_iter().skip(1).any(|argument| {
+        if argument.is_empty()
+            || argument.starts_with('-')
+            || argument.starts_with('$')
+            || argument.starts_with('~')
+            || Path::new(&argument).is_absolute()
+        {
+            return false;
+        }
+        let relative = argument.strip_prefix("./").unwrap_or(&argument);
+        fs::symlink_metadata(cwd.join(relative)).is_ok()
+    })
 }
 
 fn smb_shares_referenced_by_submit_options(
@@ -3644,7 +3810,7 @@ fn task_script_uses_cargo_cache(
     {
         return true;
     }
-    let script = String::from_utf8_lossy(script).to_ascii_lowercase();
+    let script = normalized_script_for_cache_detection(script);
     [
         "cargo",
         "rustc",
@@ -3665,7 +3831,7 @@ fn task_script_uses_build_cache(
     if task_script_uses_cargo_cache(script, interactive, task_env) {
         return true;
     }
-    let script = String::from_utf8_lossy(script).to_ascii_lowercase();
+    let script = normalized_script_for_cache_detection(script);
     [
         "cc ",
         "c++ ",
@@ -3682,6 +3848,22 @@ fn task_script_uses_build_cache(
     ]
     .iter()
     .any(|marker| script.contains(marker))
+}
+
+fn task_script_uses_pip_cache(script: &[u8], interactive: bool) -> bool {
+    if interactive && script.iter().all(u8::is_ascii_whitespace) {
+        return true;
+    }
+    let script = normalized_script_for_cache_detection(script);
+    ["pip install", "pip wheel", "uv pip"]
+        .iter()
+        .any(|marker| script.contains(marker))
+}
+
+fn normalized_script_for_cache_detection(script: &[u8]) -> String {
+    String::from_utf8_lossy(script)
+        .replace(['\'', '"'], "")
+        .to_ascii_lowercase()
 }
 
 fn inherited_task_environment() -> BTreeMap<String, String> {
@@ -3813,18 +3995,61 @@ fn prepare_task_environment_with_policy(
         .map(|prefix| validate_active_environment(config, prefix))
         .transpose()?;
 
-    // Resolve Cargo's implicit home from the submitting user's environment.
-    // A remote submission may be prepared on a controller with a different HOME.
-    if !task_env.contains_key("CARGO_HOME")
-        && let Some(cargo_home) = task_env
-            .get("HOME")
+    // Cargo's registry and Git download stores are safe to seed from the login
+    // node, but the compute-side CARGO_HOME must stay node-local. Using the NFS
+    // share directly serializes metadata and package-cache I/O across jobs.
+    if !explicit_env_keys.iter().any(|key| key == "CARGO_HOME") {
+        let inherited_cargo_home = task_env
+            .get("CARGO_HOME")
+            .filter(|value| !value.is_empty())
+            .map(Path::new);
+        let inherited_shared = inherited_cargo_home
+            .filter(|path| path.is_absolute())
+            .and_then(|path| remap_shared_path(config, path));
+        let configured_shared = if inherited_shared.is_none() {
+            task_env
+                .get("HOME")
+                .map(Path::new)
+                .and_then(|home| configured_shared_cargo_home(config, home))
+                .and_then(|path| remap_shared_path(config, &path))
+        } else {
+            None
+        };
+        if let Some(compute_path) = inherited_shared.or(configured_shared) {
+            task_env.remove("CARGO_HOME");
+            task_env.insert(
+                CARGO_HOME_SEED_ENV.into(),
+                compute_path.to_string_lossy().into_owned(),
+            );
+        }
+    }
+
+    // Inherited pip caches are also writable mutable state. Keep the selected
+    // shared cache as a one-time seed and let the Agent write to a private
+    // node-local cache unless the submitter explicitly chose PIP_CACHE_DIR.
+    if !explicit_env_keys.iter().any(|key| key == "PIP_CACHE_DIR") {
+        let inherited_shared = task_env
+            .get("PIP_CACHE_DIR")
+            .filter(|value| !value.is_empty())
             .map(Path::new)
-            .and_then(|home| configured_shared_cargo_home(config, home))
-    {
-        task_env.insert(
-            "CARGO_HOME".into(),
-            cargo_home.to_string_lossy().into_owned(),
-        );
+            .filter(|path| path.is_absolute())
+            .and_then(|path| remap_shared_path(config, path));
+        let configured_shared = if inherited_shared.is_none() {
+            task_env
+                .get("HOME")
+                .map(Path::new)
+                .map(|home| home.join("Library/Caches/pip"))
+                .and_then(|path| remap_shared_path(config, &path))
+        } else {
+            None
+        };
+        if let Some(compute_path) = inherited_shared.or(configured_shared) {
+            task_env.remove("PIP_CACHE_DIR");
+            task_env.insert(
+                PIP_CACHE_SEED_ENV.into(),
+                compute_path.to_string_lossy().into_owned(),
+            );
+        }
     }
 
     if let Some(prefix) = selected_prefix.as_deref()
@@ -6428,6 +6653,41 @@ fn hidden_fan_node_count(config: &ClusterConfig, state_dir: &Path) -> usize {
         .count()
 }
 
+fn confirmed_offline_node_ids(
+    config: &ClusterConfig,
+    state_dir: &Path,
+) -> std::collections::HashSet<String> {
+    let Ok(records) = macluster_controller::liveness::read(state_dir, &config.share_uuid) else {
+        return std::collections::HashSet::new();
+    };
+    let sampled_at = now_unix_ms();
+    config
+        .nodes
+        .iter()
+        .filter_map(|(node_id, node)| {
+            let identity = node.machine_uuid.as_deref().unwrap_or(node.host.as_str());
+            let confirmed_offline = records.get(node_id).is_some_and(|record| {
+                record.identity_key.eq_ignore_ascii_case(identity)
+                    && record.consecutive_failures
+                        >= macluster_controller::liveness::OFFLINE_AFTER_FAILURES
+                    && !record.was_recently_reachable(identity, sampled_at)
+            });
+            confirmed_offline.then(|| node_id.clone())
+        })
+        .collect()
+}
+
+fn filter_confirmed_offline_probe_candidates(
+    config: &ClusterConfig,
+    state_dir: &Path,
+    candidates: &mut std::collections::BTreeSet<String>,
+) {
+    let confirmed_offline = confirmed_offline_node_ids(config, state_dir);
+    candidates.retain(|node_id| {
+        config.nodes.contains_key(node_id) && !confirmed_offline.contains(node_id)
+    });
+}
+
 fn format_fan_control_table(results: &[NodeFanControlResult]) -> String {
     const HEADERS: [&str; 4] = ["NODE", "STATE", "TEMP", "RPM"];
 
@@ -7375,6 +7635,7 @@ fn controller(
                         "status.v1".into(),
                         "jobs.v1".into(),
                         "snapshot.upload.v1".into(),
+                        INLINE_SNAPSHOT_FEATURE.into(),
                         "agent.compatibility.v1".into(),
                         "monitor.v1".into(),
                         macluster_protocol::resources::TASK_RESOURCE_FEATURE.into(),
@@ -9342,11 +9603,13 @@ fn save_submission_cache(
         .map_err(|error| (1, error.to_string()))?;
     atomic_write(&dir.join(format!("{request_id}.script")), script)?;
     atomic_write(&dir.join(format!("{request_id}.json")), &metadata)?;
-    if let Err(error) = prune_submission_cache(
-        &dir,
-        MAX_SUBMISSION_CACHE_ENTRIES,
-        MAX_SUBMISSION_CACHE_BYTES,
-    ) {
+    if matches!(request_id.to_string().as_bytes().first(), Some(b'0'))
+        && let Err(error) = prune_submission_cache(
+            &dir,
+            MAX_SUBMISSION_CACHE_ENTRIES,
+            MAX_SUBMISSION_CACHE_BYTES,
+        )
+    {
         eprintln!("macluster: could not prune old submission cache entries: {error}");
     }
     Ok(())
@@ -9422,9 +9685,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> AppResult<()> {
             .mode(0o600)
             .open(&temp)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
+        drop(file);
         fs::rename(&temp, path)?;
-        File::open(parent)?.sync_all()?;
         Ok(())
     })();
     if result.is_err() {
@@ -9571,19 +9833,21 @@ mod tests {
     };
 
     use super::{
-        ACTIVE_ENV_PREFIX_ENV, ClusterMetricView, EXPLICIT_TASK_PATH_ENV, NodeMetricRow,
-        SUBMITTER_HOME_ENV, aggregate_metrics, build_submission, cached_monitor_samples,
-        can_defer_agent_update_for_work, controller_should_resume_after_agent_update,
-        controller_startup_policy, controller_update_blocks_submission, deferred_nodes_summary,
-        display_width, explain_legacy_power_agent, format_fan_control_table, format_job_details,
+        ACTIVE_ENV_PREFIX_ENV, CARGO_HOME_SEED_ENV, ClusterMetricView, EXPLICIT_TASK_PATH_ENV,
+        NodeMetricRow, PIP_CACHE_SEED_ENV, SUBMITTER_HOME_ENV, aggregate_metrics, build_submission,
+        cached_monitor_samples, can_defer_agent_update_for_work,
+        controller_should_resume_after_agent_update, controller_startup_policy,
+        controller_update_blocks_submission, deferred_nodes_summary, display_width,
+        explain_legacy_power_agent, format_fan_control_table, format_job_details,
         format_jobs_table, format_power, format_queue_output, interactive_job_ready_to_attach,
         is_macluster_binary_path, maybe_run_agent_update, metric_row, metric_table_header,
         one_shot_task_count, prepare_task_environment, promote_inline_command,
         prune_submission_cache, required_named_shares, run_deferred_agent_update,
-        sampled_node_belongs_in_cluster_rows, selected_local_node_id,
+        sampled_node_belongs_in_cluster_rows, selected_local_node_id, should_auto_stage_output,
         should_block_agent_update_for_pending_node_recovery, should_defer_address_migration,
         should_defer_agent_update_for_node_recovery, should_preflight_agent_update,
-        smb_shares_referenced_by_submit_options, visible_unassigned_operational_nodes,
+        smb_shares_referenced_by_submit_options, task_script_uses_cargo_cache,
+        task_script_uses_pip_cache, visible_unassigned_operational_nodes,
     };
     use macluster_core::{config::ClusterConfig, storage::Storage};
     use macluster_protocol::{
@@ -11265,7 +11529,7 @@ share_uuid = "00000000-0000-4000-8000-000000000005"
     }
 
     #[test]
-    fn msub_preserves_shared_cargo_and_pip_environment() {
+    fn msub_seeds_cargo_and_keeps_pip_caches_node_local() {
         use std::fs;
 
         let root = std::env::temp_dir().join(format!(
@@ -11280,6 +11544,7 @@ share_uuid = "00000000-0000-4000-8000-000000000005"
         let worker_root = root.join("worker-mamba");
         let (config, _, _) = environment_fixture(&root, &worker_root);
         fs::create_dir_all(software_root.join(".cargo")).unwrap();
+        fs::create_dir_all(software_root.join("pip-cache")).unwrap();
         let environment = BTreeMap::from([
             (
                 "PATH".into(),
@@ -11313,19 +11578,22 @@ share_uuid = "00000000-0000-4000-8000-000000000005"
         implicit.remove("CARGO_HOME");
         let task_env = prepare_task_environment(&config, environment, BTreeMap::new()).unwrap();
         let implicit = prepare_task_environment(&config, implicit, BTreeMap::new()).unwrap();
-        assert_eq!(implicit["CARGO_HOME"], task_env["CARGO_HOME"]);
+        assert!(!task_env.contains_key("CARGO_HOME"));
+        assert!(!implicit.contains_key("CARGO_HOME"));
+        assert_eq!(implicit[CARGO_HOME_SEED_ENV], task_env[CARGO_HOME_SEED_ENV]);
         assert_eq!(
             task_env["PIP_CONFIG_FILE"],
             worker_root.join("pip.conf").to_string_lossy()
         );
+        assert!(!task_env.contains_key("PIP_CACHE_DIR"));
         assert_eq!(
-            task_env["PIP_CACHE_DIR"],
+            task_env[PIP_CACHE_SEED_ENV],
             worker_root.join("pip-cache").to_string_lossy()
         );
         assert_eq!(task_env["PIP_NO_INDEX"], "1");
 
         assert_eq!(
-            task_env["CARGO_HOME"],
+            task_env[CARGO_HOME_SEED_ENV],
             worker_root.join(".cargo").to_string_lossy()
         );
         assert_eq!(
@@ -11341,6 +11609,25 @@ share_uuid = "00000000-0000-4000-8000-000000000005"
             "target"
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn build_cache_seeds_activate_only_for_commands_that_use_them() {
+        let environment = BTreeMap::new();
+        assert!(task_script_uses_cargo_cache(
+            b"pip install .",
+            false,
+            &environment
+        ));
+        assert!(task_script_uses_cargo_cache(
+            b"'pip' 'install' '.'",
+            false,
+            &environment
+        ));
+        assert!(task_script_uses_pip_cache(b"pip install .", false));
+        assert!(task_script_uses_pip_cache(b"'pip' 'install' '.'", false));
+        assert!(!task_script_uses_cargo_cache(b"pwd", false, &environment));
+        assert!(!task_script_uses_pip_cache(b"pwd", false));
     }
 
     #[test]
@@ -11782,6 +12069,253 @@ share_uuid = "00000000-0000-4000-8000-000000000005"
         };
         assert!(error.1.contains("inside"), "{error:?}");
         assert!(!outside.join("missing").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn staged_output_uses_node_local_temp_and_publishes_after_success() {
+        let root = std::env::temp_dir().join(format!("macluster-stage-output-{}", Id128::random()));
+        let (config, shared, _) = environment_fixture(&root, &root.join("software"));
+        let options = crate::arguments::SubmitOptions {
+            interactive: true,
+            stage_output: true,
+            wrap: Some("'/bin/true'".into()),
+            cwd: Some(shared),
+            env: BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+            ..Default::default()
+        };
+        let (_, script) = build_submission(&config, &options).unwrap();
+        let script = String::from_utf8(script).unwrap();
+        assert!(script.starts_with("#!/bin/bash\n"), "{script}");
+        assert!(!script.contains("set -eo pipefail"), "{script}");
+        assert!(
+            !script.contains("cd \"$macluster_output_root\""),
+            "{script}"
+        );
+        assert!(
+            !script.contains("trap macluster_output_finish EXIT"),
+            "{script}"
+        );
+        assert!(
+            script.contains("export MCLUSTER_OUTPUT_DIR=\"$macluster_output_root\""),
+            "{script}"
+        );
+        assert!(script.contains("MCLUSTER_LOCAL_TMPDIR"), "{script}");
+        assert!(
+            script.contains("node-local staging is unavailable"),
+            "{script}"
+        );
+        assert!(
+            script.contains("macluster_output_publish_root=$PWD"),
+            "{script}"
+        );
+        assert!(script.contains("/bin/bash -c"), "{script}");
+        assert!(script.contains("/usr/bin/rsync -a"), "{script}");
+        assert!(script.contains("/bin/true"), "{script}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn staged_output_preserves_cwd_exit_status_and_publishes_after_exec() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!("macluster-stage-exec-{}", Id128::random()));
+        let workdir = root.join("work");
+        let staging = root.join("tmp");
+        fs::create_dir_all(&workdir).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        fs::set_permissions(&workdir, fs::Permissions::from_mode(0o775)).unwrap();
+        fs::write(workdir.join("input1.txt"), "hello-glob").unwrap();
+
+        let run_wrapper = |wrap: &str| {
+            let script = super::staged_output_script(wrap);
+            let script_path = root.join(format!("run-{}.sh", Id128::random()));
+            fs::write(&script_path, script).unwrap();
+            std::process::Command::new("/bin/bash")
+                .arg(&script_path)
+                .current_dir(&workdir)
+                .env("MCLUSTER_LOCAL_TMPDIR", &staging)
+                .env("MCLUSTER_NODE", "test-node")
+                .output()
+                .unwrap()
+        };
+
+        // 1. exec inside the wrapped command must still publish staged output
+        // without altering the destination directory permissions.
+        let out = run_wrapper("exec /bin/sh -c 'printf ok > \"$MCLUSTER_OUTPUT_DIR/exec.txt\"'");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(fs::read_to_string(workdir.join("exec.txt")).unwrap(), "ok");
+        assert_eq!(
+            fs::metadata(&workdir).unwrap().permissions().mode() & 0o7777,
+            0o775
+        );
+
+        // 2. false; true must preserve standard bash exit-code semantics (exit 0)
+        // and leave destination permissions untouched even when staging dir is empty.
+        let out = run_wrapper("false; true");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            fs::metadata(&workdir).unwrap().permissions().mode() & 0o7777,
+            0o775
+        );
+
+        // 3. Relative globs in $PWD must still resolve.
+        let out = run_wrapper("cat input*.txt > \"$MCLUSTER_OUTPUT_DIR/glob.txt\"");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(workdir.join("glob.txt")).unwrap(),
+            "hello-glob"
+        );
+        assert_eq!(
+            fs::metadata(&workdir).unwrap().permissions().mode() & 0o7777,
+            0o775
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inline_snapshot_requires_controller_capability() {
+        let mut hello = ControllerHello {
+            protocol_version: macluster_protocol::control::CONTROL_PROTOCOL_VERSION,
+            binding_digest: "b".repeat(64),
+            namespace: "ns".into(),
+            uid: 501,
+            build_id: "test".into(),
+            capabilities: vec!["snapshot.upload.v1".into()],
+            controller_epoch: macluster_protocol::types::ControllerEpoch {
+                controller_uuid: macluster_protocol::identifiers::ControllerUuid::random(),
+                epoch: 1,
+            },
+            config_generation: 1,
+            lifecycle: ControllerLifecycle::Ready,
+        };
+        assert!(!super::controller_supports_inline_snapshot(&hello));
+        hello
+            .capabilities
+            .push(super::INLINE_SNAPSHOT_FEATURE.into());
+        assert!(super::controller_supports_inline_snapshot(&hello));
+    }
+
+    #[test]
+    fn cross_storage_inline_submission_auto_stages_without_hiding_relative_inputs() {
+        let root = std::env::temp_dir().join(format!("macluster-auto-stage-{}", Id128::random()));
+        let shared = root.join("shared");
+        let external = root.join("external");
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&external).unwrap();
+        fs::write(shared.join("input.txt"), "relative input").unwrap();
+        fs::write(external.join("data.bin"), "external input").unwrap();
+        let config = ClusterConfig::parse(&format!(
+            r#"
+[cluster]
+name = "auto-stage"
+default_queue = "compute"
+login_node = "login"
+shared_root = "{}"
+share_uuid = "00000000-0000-4000-8000-000000000001"
+storage_server = "login"
+protocol_version = 1
+
+[queues.compute]
+nodes = ["worker"]
+scheduler = "fifo"
+
+[nodes.login]
+host = "192.0.2.1"
+transport = "local"
+machine_uuid = "01234567-89ab-cdef-0123-456789abcdef"
+execution_uid = 501
+
+[nodes.worker]
+host = "192.0.2.2"
+transport = "ssh"
+
+[nodes.nas-01]
+host = "192.0.2.20"
+transport = "storage"
+
+[shares.external]
+protocol = "nfs"
+server = "nas-01"
+source_root = "{}"
+mount_root = "{}"
+share_uuid = "00000000-0000-4000-8000-000000000002"
+"#,
+            shared.display(),
+            external.display(),
+            external.display()
+        ))
+        .unwrap();
+        let external_data = external.join("data.bin");
+        let mut options = crate::arguments::SubmitOptions {
+            interactive: true,
+            wrap: Some(format!("'/bin/echo' '{}'", external_data.display())),
+            cwd: Some(shared.clone()),
+            env: BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+            ..Default::default()
+        };
+        let required = vec!["external".into()];
+        assert!(should_auto_stage_output(
+            &config,
+            &shared,
+            &required,
+            options.wrap.as_deref(),
+            &shared
+        ));
+        let (_, script) = build_submission(&config, &options).unwrap();
+        assert!(String::from_utf8_lossy(&script).contains("macluster_output_publish_root=$PWD"));
+
+        options.wrap = Some(format!(
+            "'/bin/cat' 'input.txt' '{}'",
+            external_data.display()
+        ));
+        assert!(!should_auto_stage_output(
+            &config,
+            &shared,
+            &required,
+            options.wrap.as_deref(),
+            &shared
+        ));
+        let (_, script) = build_submission(&config, &options).unwrap();
+        assert!(!String::from_utf8_lossy(&script).contains("macluster_output_publish_root=$PWD"));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn staged_output_rejects_script_files_and_bare_interactive_shells() {
+        let root = std::env::temp_dir().join(format!("macluster-stage-reject-{}", Id128::random()));
+        let (config, shared, _) = environment_fixture(&root, &root.join("software"));
+        for options in [
+            crate::arguments::SubmitOptions {
+                stage_output: true,
+                script: Some(shared.join("job.sh")),
+                cwd: Some(shared.clone()),
+                ..Default::default()
+            },
+            crate::arguments::SubmitOptions {
+                interactive: true,
+                stage_output: true,
+                cwd: Some(shared.clone()),
+                ..Default::default()
+            },
+        ] {
+            let error = build_submission(&config, &options).unwrap_err();
+            assert!(error.1.contains("--stage-output requires"), "{error:?}");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -12584,6 +13118,7 @@ OPTIONS
   -o, --output PATH   Set stdout destination.
   -e, --error PATH    Set stderr destination.
   --env KEY=VALUE     Override one environment variable.
+  --stage-output      Stage outputs in $MCLUSTER_OUTPUT_DIR and rsync on success.
   -v, --verbose       Save timestamped output and resource samples.
 
 EXAMPLES
@@ -12608,6 +13143,10 @@ OPTIONS
   -o, --output PATH   Set stdout destination.
   -e, --error PATH    Set stderr destination.
   --env KEY=VALUE     Override one environment variable.
+  --stage-output      Keep the job working directory and expose a node-local
+                      staging directory at $MCLUSTER_OUTPUT_DIR (cross-server
+                      inline jobs auto-stage). On success, rsync files written
+                      to $MCLUSTER_OUTPUT_DIR back to the job working directory.
   -v, --verbose       Save timestamped output and CPU/memory samples. Off by
                       default. With -Is, also print client-side phase timings.
   -Is                 Attach to a PTY. Without a command, open a shell.

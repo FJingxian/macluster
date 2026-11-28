@@ -38,8 +38,8 @@ use macluster_protocol::{
     identifiers::{Id128, StartToken},
     types::{
         ACTIVE_ENV_PREFIX_ENV, BUILD_CACHE_MAINTENANCE_ENV, CARGO_HOME_SEED_ENV,
-        EXPLICIT_TASK_PATH_ENV, JobState, RuntimePhase, VERBOSE_TASK_LOG_ENV,
-        VERBOSE_TASK_LOG_FILES,
+        EXPLICIT_TASK_PATH_ENV, JobState, NODE_LOCAL_TMPDIR_ENV, PIP_CACHE_SEED_ENV, RuntimePhase,
+        VERBOSE_TASK_LOG_ENV, VERBOSE_TASK_LOG_FILES,
     },
 };
 
@@ -49,7 +49,13 @@ const BASE_TASK_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 const LOCAL_JOB_LOG_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
 const MANAGED_CACHE_LIMIT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MANAGED_CACHE_GC_INTERVAL: Duration = Duration::from_secs(60 * 60);
-const MANAGED_CACHE_KINDS: &[&str] = &["cargo-target", "cargo-home", "ccache", "sccache"];
+const MANAGED_CACHE_KINDS: &[&str] = &[
+    "cargo-target",
+    "cargo-home",
+    "pip-cache",
+    "ccache",
+    "sccache",
+];
 const LOCAL_JOB_LOG_PAYLOADS: &[&str] = &[
     "script.sh",
     "stdout.log",
@@ -431,6 +437,9 @@ fn configure_task_environment(
     job_id: u64,
     record: &AgentRecord,
 ) -> Result<(), AgentError> {
+    #[cfg(test)]
+    interactive::delay_test_environment_prepare(job_id);
+
     // Registry downloads remain reusable across node-local SDK adaptation.
     let cargo_home = cargo_home_directory(record)?;
     let overrides = sdk::environment_overrides(&record.spec.env).map_err(AgentError::State)?;
@@ -453,6 +462,7 @@ fn configure_task_environment(
         eprintln!("macluster-agent: could not prune old build caches: {error}");
     }
     let cargo_target = cargo_target_directory(record)?;
+    let pip_cache = compiler_cache_directory(record, "PIP_CACHE_DIR", "pip-cache")?;
     let ccache = compiler_cache_directory(record, "CCACHE_DIR", "ccache")?;
     let sccache = compiler_cache_directory(record, "SCCACHE_DIR", "sccache")?;
     if cargo_target_is_managed(record) {
@@ -469,11 +479,24 @@ fn configure_task_environment(
                     matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1")
                 });
             if let Err(error) = seed_cargo_home_cache(Path::new(seed_path), &cargo_home, refresh) {
+                record_cache_seed_error(&cargo_home, "cargo-home", &error);
                 eprintln!(
                     "macluster-agent: could not seed the node-local Cargo cache from {}: {error}; Cargo will use the local cache and may download missing packages",
                     seed_path
                 );
             }
+        }
+    }
+    if compiler_cache_is_managed(record, "PIP_CACHE_DIR") {
+        ensure_private_cache(&pip_cache, "pip-cache")?;
+        if let Some(seed_path) = record.spec.env.get(PIP_CACHE_SEED_ENV)
+            && let Err(error) = seed_pip_cache(Path::new(seed_path), &pip_cache)
+        {
+            record_cache_seed_error(&pip_cache, "pip-cache", &error);
+            eprintln!(
+                "macluster-agent: could not seed the node-local pip cache from {}: {error}; pip will use the local cache and may download missing packages",
+                seed_path
+            );
         }
     }
     if compiler_cache_is_managed(record, "CCACHE_DIR") {
@@ -489,6 +512,7 @@ fn configure_task_environment(
         .env("TMPDIR", std::env::temp_dir())
         .env("TMP", std::env::temp_dir())
         .env("TEMP", std::env::temp_dir())
+        .env(NODE_LOCAL_TMPDIR_ENV, std::env::temp_dir())
         .env("PATH", task_path(record))
         .env("MCLUSTER_JOB_ID", job_id.to_string())
         .env("MCLUSTER_JOB_NAME", &record.spec.name)
@@ -502,6 +526,7 @@ fn configure_task_environment(
             && key != ACTIVE_ENV_PREFIX_ENV
             && key != "CARGO_TARGET_DIR"
             && key != "CARGO_HOME"
+            && key != "PIP_CACHE_DIR"
             && key != "CCACHE_DIR"
             && key != "SCCACHE_DIR"
             && !key.starts_with("MCLUSTER_")
@@ -511,6 +536,7 @@ fn configure_task_environment(
     }
     command.env("CARGO_TARGET_DIR", cargo_target);
     command.env("CARGO_HOME", cargo_home);
+    command.env("PIP_CACHE_DIR", pip_cache);
     command.env("CCACHE_DIR", ccache);
     command.env("SCCACHE_DIR", sccache);
     command.env("PWD", &record.spec.cwd);
@@ -617,10 +643,7 @@ fn managed_cache_directory(
     }
     for (name, value) in &record.spec.env {
         if is_toolchain_cache_variable(name) {
-            key.push_str(name);
-            key.push('=');
-            key.push_str(value);
-            key.push('\0');
+            append_toolchain_cache_key(&mut key, name, value);
         }
     }
     let digest = sha256_hex(key.as_bytes()).map_err(|error| {
@@ -632,6 +655,23 @@ fn managed_cache_directory(
         .join(cache_kind)
         .join(namespace)
         .join(digest))
+}
+
+fn append_toolchain_cache_key(key: &mut String, name: &str, value: &str) {
+    key.push_str(name);
+    key.push('=');
+    if name == "PATH" {
+        let mut entries = Vec::new();
+        for entry in value.split(':').filter(|entry| !entry.is_empty()) {
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+        }
+        key.push_str(&entries.join(":"));
+    } else {
+        key.push_str(value);
+    }
+    key.push('\0');
 }
 
 fn is_toolchain_cache_variable(key: &str) -> bool {
@@ -682,7 +722,7 @@ fn is_toolchain_cache_variable(key: &str) -> bool {
 }
 
 fn ensure_private_cache(path: &Path, cache_kind: &str) -> Result<(), AgentError> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::DirBuilderExt;
 
     let temp_root = std::env::temp_dir().canonicalize()?;
     let managed_root = temp_root.join("macluster").join(cache_kind);
@@ -716,30 +756,20 @@ fn ensure_private_cache(path: &Path, cache_kind: &str) -> Result<(), AgentError>
                         current.display()
                     )));
                 }
-                if metadata.uid() != unsafe { libc::geteuid() }
-                    || metadata.permissions().mode() & 0o077 != 0
-                {
-                    return Err(AgentError::State(format!(
-                        "{cache_kind} cache directory {} must be owned by this account and private (mode 0700)",
-                        current.display()
-                    )));
-                }
+                secure_private_cache_directory(cache_kind, &current, &metadata)?;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 match fs::DirBuilder::new().mode(0o700).create(&current) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                         let metadata = fs::symlink_metadata(&current)?;
-                        if !metadata.is_dir()
-                            || metadata.file_type().is_symlink()
-                            || metadata.uid() != unsafe { libc::geteuid() }
-                            || metadata.permissions().mode() & 0o077 != 0
-                        {
+                        if !metadata.is_dir() || metadata.file_type().is_symlink() {
                             return Err(AgentError::State(format!(
-                                "{cache_kind} cache directory {} was concurrently created without safe ownership or permissions",
+                                "{cache_kind} cache directory {} was concurrently created as an unsafe path",
                                 current.display()
                             )));
                         }
+                        secure_private_cache_directory(cache_kind, &current, &metadata)?;
                     }
                     Err(error) => return Err(error.into()),
                 }
@@ -748,6 +778,41 @@ fn ensure_private_cache(path: &Path, cache_kind: &str) -> Result<(), AgentError>
         }
     }
     Ok(())
+}
+
+fn secure_private_cache_directory(
+    cache_kind: &str,
+    path: &Path,
+    metadata: &fs::Metadata,
+) -> Result<(), AgentError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(AgentError::State(format!(
+            "{cache_kind} cache directory {} must be owned by this account",
+            path.display()
+        )));
+    }
+    if metadata.permissions().mode() & 0o077 != 0 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|error| {
+            AgentError::State(format!(
+                "could not make {cache_kind} cache directory {} private: {error}",
+                path.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn record_cache_seed_error(destination: &Path, cache_kind: &str, error: &io::Error) {
+    let _ = fs::write(
+        destination.join(format!(".macluster-{cache_kind}-seed-error")),
+        error.to_string(),
+    );
+}
+
+fn clear_cache_seed_error(destination: &Path, cache_kind: &str) {
+    let _ = fs::remove_file(destination.join(format!(".macluster-{cache_kind}-seed-error")));
 }
 
 fn seed_cargo_home_cache(source: &Path, destination: &Path, refresh: bool) -> io::Result<()> {
@@ -759,6 +824,7 @@ fn seed_cargo_home_cache(source: &Path, destination: &Path, refresh: bool) -> io
         ));
     }
     ensure_real_cache_directory(destination)?;
+    clear_cache_seed_error(destination, "cargo-home");
     sync_cargo_home_files(source, destination)?;
     let source_identity = source.canonicalize()?.to_string_lossy().into_owned();
     let marker = destination.join(".macluster-seed-v1");
@@ -796,6 +862,37 @@ fn seed_cargo_home_cache(source: &Path, destination: &Path, refresh: bool) -> io
         }
     }
 
+    write_private_file_atomic(&marker, source_identity.as_bytes())
+}
+
+fn seed_pip_cache(source: &Path, destination: &Path) -> io::Result<()> {
+    let source_metadata = fs::symlink_metadata(source)?;
+    if !source_metadata.is_dir() || source_metadata.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "shared pip cache is not a real directory",
+        ));
+    }
+    ensure_real_cache_directory(destination)?;
+    clear_cache_seed_error(destination, "pip-cache");
+    let source_identity = source.canonicalize()?.to_string_lossy().into_owned();
+    let marker = destination.join(".macluster-seed-v1");
+    match fs::symlink_metadata(&marker) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+            if fs::read_to_string(&marker).is_ok_and(|saved| saved == source_identity) {
+                return Ok(());
+            }
+        }
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "pip cache seed marker is not a regular file",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    copy_cache_tree(source, destination)?;
     write_private_file_atomic(&marker, source_identity.as_bytes())
 }
 
@@ -1103,6 +1200,9 @@ fn managed_cache_paths(record: &AgentRecord) -> Vec<PathBuf> {
     }
     if cargo_home_is_managed(record) {
         add("cargo-home", false);
+    }
+    if compiler_cache_is_managed(record, "PIP_CACHE_DIR") {
+        add("pip-cache", false);
     }
     if compiler_cache_is_managed(record, "CCACHE_DIR") {
         add("ccache", false);
@@ -1835,7 +1935,9 @@ fn sync_log_with_progress(
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
-    let local_len = local.metadata()?.len();
+    let local_metadata = local.metadata()?;
+    let local_is_regular_file = local_metadata.is_file();
+    let local_len = local_metadata.len();
 
     let Some(metadata) = shared_metadata else {
         let mut output = OpenOptions::new()
@@ -1844,7 +1946,9 @@ fn sync_log_with_progress(
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(shared)?;
-        copy_log_contents(&mut local, &mut output, progress)?;
+        if !local_is_regular_file || local_len > 0 {
+            copy_log_contents(&mut local, &mut output, progress)?;
+        }
         output.sync_all()?;
         return Ok(());
     };
@@ -1854,7 +1958,7 @@ fn sync_log_with_progress(
             "shared output is not a regular file",
         ));
     }
-    if metadata.len() > local_len {
+    if local_is_regular_file && metadata.len() > local_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "shared output is longer than the retained local output",
@@ -1948,7 +2052,7 @@ fn publish_sidecar_atomically(
         }
     }
     fs::remove_file(&temp)?;
-    File::open(parent)?.sync_all()
+    Ok(())
 }
 
 fn compare_files(left: &Path, right: &Path, progress: &mut dyn FnMut()) -> io::Result<()> {
@@ -2268,6 +2372,64 @@ mod tests {
         assert!(schedule.should_sample(started + Duration::from_millis(600), true));
         assert!(!schedule.should_sample(started + Duration::from_secs(5), false));
         assert!(schedule.should_sample(started + Duration::from_millis(5_600), false));
+    }
+
+    #[test]
+    fn duplicate_path_entries_do_not_invalidate_managed_build_caches() {
+        let mut compact = String::new();
+        append_toolchain_cache_key(
+            &mut compact,
+            "PATH",
+            "/opt/homebrew/bin:/usr/bin:/bin:/opt/homebrew/bin",
+        );
+        let mut normalized = String::new();
+        append_toolchain_cache_key(&mut normalized, "PATH", "/opt/homebrew/bin:/usr/bin:/bin");
+        assert_eq!(compact, normalized);
+    }
+
+    #[test]
+    fn pip_cache_seed_copies_shared_files_once() {
+        let root = std::env::temp_dir().join(format!(
+            "macluster-pip-seed-{}-{}",
+            std::process::id(),
+            Id128::random()
+        ));
+        let source = root.join("shared");
+        let destination = root.join("local");
+        fs::create_dir_all(source.join("http-v2/cache")).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(source.join("http-v2/cache/wheel"), b"cached wheel").unwrap();
+
+        seed_pip_cache(&source, &destination).unwrap();
+        assert_eq!(
+            fs::read(destination.join("http-v2/cache/wheel")).unwrap(),
+            b"cached wheel"
+        );
+
+        fs::write(source.join("http-v2/cache/later"), b"new wheel").unwrap();
+        seed_pip_cache(&source, &destination).unwrap();
+        assert!(!destination.join("http-v2/cache/later").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn same_owner_legacy_cache_permissions_are_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "macluster-cache-permissions-{}-{}",
+            std::process::id(),
+            Id128::random()
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        let metadata = fs::symlink_metadata(&root).unwrap();
+        secure_private_cache_directory("pip-cache", &root, &metadata).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]

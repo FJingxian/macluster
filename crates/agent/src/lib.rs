@@ -36,13 +36,15 @@ use macluster_protocol::{
     types::{
         ControllerEpoch, ExecutionStatus, FanControlStatus, FanHelperCommand, FanHelperResponse,
         FanPolicy, INTERACTIVE_PTY_FEATURE, JobMode, JobSnapshotUpload, JobSpec, JobState,
-        NfsShareMarker, NodeHealth, Operation, PROTOCOL_VERSION, ProtocolError, Request, Response,
-        ResponseBody, RuntimePhase, SNAPSHOT_UPLOAD_CHUNK_BYTES, SnapshotRef, SnapshotUpload,
-        StartResult,
+        MAX_INLINE_JOB_SNAPSHOT_BYTES, NfsShareMarker, NodeHealth, Operation, PROTOCOL_VERSION,
+        ProtocolError, Request, Response, ResponseBody, RuntimePhase, SNAPSHOT_UPLOAD_CHUNK_BYTES,
+        SnapshotRef, SnapshotUpload, StartResult,
     },
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+const MAX_AGENT_TOMBSTONES: usize = 64;
 
 #[derive(Debug, Error)]
 pub enum AgentError {
@@ -467,16 +469,28 @@ fn handle_operation_with_config_path(
             start_token,
             job_id,
             spec,
-        } => start_job(
-            controller,
-            start_token,
-            job_id,
-            spec,
-            config,
-            state_dir,
-            local_node_id,
-        )
-        .map(ResponseBody::Started),
+            inline_snapshot_hex,
+        } => {
+            if let Some(hex) = inline_snapshot_hex.as_deref() {
+                stage_inline_job_snapshot(
+                    controller,
+                    state_dir,
+                    job_id,
+                    spec.snapshot.as_ref(),
+                    hex,
+                )?;
+            }
+            start_job(
+                controller,
+                start_token,
+                job_id,
+                spec,
+                config,
+                state_dir,
+                local_node_id,
+            )
+            .map(ResponseBody::Started)
+        }
         Operation::CancelJob {
             controller,
             start_token,
@@ -1422,6 +1436,10 @@ fn validate_current_node_identity(node: &NodeConfig) -> Result<(), String> {
 }
 
 fn local_machine_uuid() -> Result<String, String> {
+    static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(cached) = CACHE.get() {
+        return Ok(cached.clone());
+    }
     let output = Command::new("/usr/sbin/ioreg")
         .args(["-rd1", "-c", "IOPlatformExpertDevice"])
         .output()
@@ -1437,7 +1455,9 @@ fn local_machine_uuid() -> Result<String, String> {
         .map(|value| value.trim_matches('"').trim())
         .ok_or_else(|| "IOPlatformUUID was not present in ioreg output".to_owned())?;
     Id128::parse(value).map_err(|error| format!("invalid IOPlatformUUID: {error}"))?;
-    Ok(value.to_ascii_lowercase())
+    let normalized = value.to_ascii_lowercase();
+    let _ = CACHE.set(normalized.clone());
+    Ok(normalized)
 }
 
 fn node_health(config: &ClusterConfig, local_node_id: &str) -> Result<NodeHealth, AgentError> {
@@ -2039,6 +2059,9 @@ fn status(state_dir: &Path) -> Result<ExecutionStatus, ProtocolError> {
         let mut store = read_store(state_dir).map_err(protocol_failed)?;
         let had_stale_barrier = store.nfs_reboot_barrier.is_some();
         refresh_nfs_reboot_barrier(&mut store, &current_boot);
+        if compact_tombstones(&mut store) {
+            write_store(state_dir, &store).map_err(protocol_failed)?;
+        }
         if had_stale_barrier && store.nfs_reboot_barrier.is_none() {
             write_store(state_dir, &store).map_err(protocol_failed)?;
         }
@@ -2739,7 +2762,10 @@ fn write_store(state_dir: &Path, store: &AgentStore) -> Result<(), AgentError> {
     if let Some(active) = &store.active {
         write_execution_receipt(state_dir, active)?;
     }
-    let bytes = serde_json::to_vec(store).map_err(|error| AgentError::State(error.to_string()))?;
+    let mut compacted = store.clone();
+    compact_tombstones(&mut compacted);
+    let bytes =
+        serde_json::to_vec(&compacted).map_err(|error| AgentError::State(error.to_string()))?;
     let path = state_dir.join("agent-state.json");
     let temp = state_dir.join(format!(".agent-state-{}.tmp", Id128::random()));
     let result = (|| -> io::Result<()> {
@@ -2750,8 +2776,8 @@ fn write_store(state_dir: &Path, store: &AgentStore) -> Result<(), AgentError> {
             .open(&temp)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
+        drop(file);
         fs::rename(&temp, &path)?;
-        File::open(state_dir)?.sync_all()?;
         Ok(())
     })();
     if result.is_err() {
@@ -2759,6 +2785,15 @@ fn write_store(state_dir: &Path, store: &AgentStore) -> Result<(), AgentError> {
     }
     result?;
     Ok(())
+}
+
+fn compact_tombstones(store: &mut AgentStore) -> bool {
+    let excess = store.tombstones.len().saturating_sub(MAX_AGENT_TOMBSTONES);
+    if excess == 0 {
+        return false;
+    }
+    store.tombstones.drain(..excess);
+    true
 }
 
 fn execution_receipt_path(state: &Path, job_id: u64, token: StartToken) -> PathBuf {
@@ -3219,6 +3254,59 @@ fn commit_job_snapshot_upload(
         .map_err(|_| protocol_failed("committed job snapshot digest or size does not match"))
 }
 
+fn stage_inline_job_snapshot(
+    controller: ControllerEpoch,
+    state_dir: &Path,
+    job_id: u64,
+    snapshot: Option<&SnapshotRef>,
+    data_hex: &str,
+) -> Result<(), ProtocolError> {
+    let snapshot = snapshot.ok_or(ProtocolError::InvalidRequest)?;
+    let data = hex_decode(data_hex).map_err(protocol_failed)?;
+    if data.len() > MAX_INLINE_JOB_SNAPSHOT_BYTES || data.len() as u64 != snapshot.size_bytes {
+        return Err(ProtocolError::InvalidRequest);
+    }
+    if sha256_hex(&data).map_err(protocol_failed)? != snapshot.sha256 {
+        return Err(protocol_failed("inline job snapshot digest does not match"));
+    }
+    let upload = JobSnapshotUpload {
+        job_id,
+        snapshot: snapshot.clone(),
+    };
+    validate_job_snapshot_upload(&upload)?;
+    {
+        let _lock = StateLock::acquire(state_dir).map_err(protocol_failed)?;
+        let mut store = read_store(state_dir).map_err(protocol_failed)?;
+        admit_epoch(&mut store, controller).map_err(ProtocolError::Failed)?;
+    }
+    let destination = job_snapshot_path(state_dir, &upload)?;
+    if destination.exists() {
+        verify_file(&destination, &upload.snapshot)
+            .map_err(|_| protocol_failed("existing job snapshot digest or size does not match"))?;
+        return Ok(());
+    }
+    let parent = destination
+        .parent()
+        .ok_or_else(|| ProtocolError::Failed("job snapshot path has no parent".into()))?;
+    let temp = parent.join(format!(".inline-{}-{}.tmp", job_id, Id128::random()));
+    let write_result = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temp)?;
+        file.write_all(&data)?;
+        drop(file);
+        fs::rename(&temp, &destination)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    write_result.map_err(protocol_failed)
+}
+
 #[cfg(test)]
 fn hex_encode(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -3349,14 +3437,23 @@ fn process_identity(pid: u32, expected_start_id: &str) -> ProcessIdentity {
 }
 
 fn boot_id() -> String {
-    Command::new("/usr/sbin/sysctl")
+    static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(cached) = CACHE.get() {
+        return cached.clone();
+    }
+    let value = Command::new("/usr/sbin/sysctl")
         .args(["-n", "kern.boottime"])
         .output()
         .ok()
         .filter(|output| output.status.success())
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "unknown".into())
+        .filter(|value| !value.is_empty());
+    if let Some(value) = value {
+        let _ = CACHE.set(value.clone());
+        value
+    } else {
+        "unknown".into()
+    }
 }
 
 fn boot_id_changed(previous: &str, current: &str) -> bool {
@@ -4199,6 +4296,28 @@ transport = "ssh"
             TEST_SHARE_UUID
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn terminal_tombstones_are_bounded_without_touching_active_execution() {
+        let (root, state_dir, _, _) = status_fixture(
+            "bounded-tombstones",
+            "boot-current",
+            Some(JobState::Completed),
+            false,
+        );
+        let mut store = read_store(&state_dir).unwrap();
+        let active = store.active.clone().unwrap();
+        store.tombstones = (0..(MAX_AGENT_TOMBSTONES * 4))
+            .map(|_| active.clone())
+            .collect();
+
+        write_store(&state_dir, &store).unwrap();
+
+        let persisted = read_store(&state_dir).unwrap();
+        assert!(persisted.active.is_some());
+        assert_eq!(persisted.tombstones.len(), MAX_AGENT_TOMBSTONES);
+        fs::remove_dir_all(root).unwrap();
     }
 
     // Recovery and publication are deliberately separate now. These tests

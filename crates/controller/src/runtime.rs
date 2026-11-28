@@ -30,8 +30,8 @@ use macluster_protocol::{
     nfs_admin::{NfsAlias, NfsExportCleanup, NfsMount, NfsMountProfile},
     types::{
         ControllerEpoch, INTERACTIVE_PTY_FEATURE, JobMode, JobRecord, JobSnapshotUpload, JobState,
-        NfsShareMarker, Operation, ProtocolError, ResponseBody, SNAPSHOT_UPLOAD_CHUNK_BYTES,
-        SnapshotUpload,
+        MAX_INLINE_JOB_SNAPSHOT_BYTES, NfsShareMarker, Operation, ProtocolError, ResponseBody,
+        SNAPSHOT_UPLOAD_CHUNK_BYTES, SnapshotUpload,
     },
 };
 
@@ -43,19 +43,19 @@ use crate::{
     wake::{ControllerWake, WakeError, notify_controller},
 };
 
-const PROBE_WORKERS: usize = 8;
-const CONTROL_WORKERS: usize = 4;
+const PROBE_WORKERS: usize = 16;
+const CONTROL_WORKERS: usize = 16;
 const FAN_CONTROL_WORKERS: usize = 2;
 const FAN_CONTROL_NODE_WORKERS: usize = 32;
 const SMB_CLEANUP_RETRY_INTERVAL: Duration = Duration::from_secs(15);
 const LEGACY_SMB_DISCOVERY_INTERVAL: Duration = Duration::from_secs(300);
 const FAN_CONTROL_ENDPOINT_TIMEOUT: Duration = Duration::from_millis(350);
 const SHARE_WORKERS: usize = 1;
-const SNAPSHOT_WORKERS: usize = 2;
+const SNAPSHOT_WORKERS: usize = 8;
 const NFS_RECONCILE_WORKERS: usize = 2;
 const SMB_RECONCILE_WORKERS: usize = 2;
 const WORK_QUEUE_FACTOR: usize = 1;
-const NODE_STATUS_TTL: Duration = Duration::from_secs(6);
+const NODE_STATUS_TTL: Duration = Duration::from_secs(15);
 const IDLE_NODE_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 const NODE_HEALTH_TTL: Duration = Duration::from_secs(60);
 const NODE_HEALTH_RETRY: Duration = Duration::from_secs(5);
@@ -64,6 +64,7 @@ const MAINTENANCE_HOST_UNREACHABLE_TTL: Duration = Duration::from_secs(30);
 const NFS_RECONCILE_LOG_INTERVAL: Duration = Duration::from_secs(300);
 const SMB_RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
 const SHARE_HEALTH_TTL: Duration = Duration::from_secs(10);
+const SHARE_HEALTH_REFRESH_INTERVAL: Duration = Duration::from_secs(7);
 const SHARE_HEALTH_REFRESH_GRACE: Duration = Duration::from_secs(5);
 const SHARE_HEALTH_RETRY: Duration = Duration::from_secs(5);
 const MAX_WORK_RESULT_AGE: Duration = Duration::from_secs(12);
@@ -551,6 +552,61 @@ fn storage_health_with_transport<T: NodeTransport>(config: &ClusterConfig, trans
     )
 }
 
+fn publish_local_snapshot_direct(
+    source: &std::path::Path,
+    job_dir: &std::path::Path,
+    snapshot: &macluster_protocol::types::SnapshotRef,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let bytes = fs::read(source).map_err(|error| format!("cannot read local snapshot: {error}"))?;
+    if bytes.len() as u64 != snapshot.size_bytes
+        || macluster_protocol::framing::sha256_hex(&bytes).map_err(|error| error.to_string())?
+            != snapshot.sha256
+    {
+        return Err("local snapshot does not match its recorded digest".into());
+    }
+    fs::create_dir_all(job_dir).map_err(|error| error.to_string())?;
+    let destination = job_dir.join("script.sh");
+    if destination.exists() {
+        let existing = fs::read(&destination)
+            .map_err(|error| format!("cannot verify shared snapshot: {error}"))?;
+        if existing.len() as u64 == snapshot.size_bytes
+            && macluster_protocol::framing::sha256_hex(&existing)
+                .map_err(|error| error.to_string())?
+                == snapshot.sha256
+        {
+            fs::File::open(&destination)
+                .and_then(|file| file.sync_all())
+                .map_err(|error| format!("cannot sync shared snapshot: {error}"))?;
+            fs::File::open(job_dir)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|error| format!("cannot sync shared snapshot directory: {error}"))?;
+            return Ok(());
+        }
+        return Err("existing shared snapshot does not match its recorded digest".into());
+    }
+    let temp = job_dir.join(format!(".script-{}.tmp", Id128::random()));
+    let write_result = (|| -> io::Result<()> {
+        let mut output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        output.write_all(&bytes)?;
+        output.sync_all()?;
+        drop(output);
+        fs::rename(&temp, &destination)?;
+        fs::File::open(job_dir)?.sync_all()?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    write_result.map_err(|error| error.to_string())
+}
+
 fn publish_snapshot_with_transport<T: NodeTransport>(
     config: &ClusterConfig,
     transport: &T,
@@ -849,7 +905,11 @@ impl RuntimeState {
                 deadline = deadline.min(node.next_control_at);
             }
         }
-        if deadline <= now { fallback } else { deadline }
+        if deadline <= now {
+            now + Duration::from_millis(25)
+        } else {
+            deadline
+        }
     }
 
     fn operation_id(&mut self) -> u64 {
@@ -1099,7 +1159,7 @@ impl RuntimeState {
                     self.share_ready = Some((ready, tag.started_at));
                     self.next_share_probe = now
                         + if ready {
-                            SHARE_HEALTH_TTL
+                            SHARE_HEALTH_REFRESH_INTERVAL
                         } else {
                             SHARE_HEALTH_RETRY
                         };
@@ -1351,6 +1411,7 @@ impl RuntimeState {
                         };
                         runtime.next_probe_at = now;
                         runtime.status = None;
+                        let mut next_control_delay = Duration::ZERO;
                         match completion.result {
                             WorkerResult::Control(Ok(response)) => {
                                 runtime.control_failures = 0;
@@ -1401,8 +1462,17 @@ impl RuntimeState {
                                     runtime.status = None;
                                     runtime.next_probe_at = now;
                                 } else {
+                                    let is_busy = matches!(
+                                        error,
+                                        TransportError::Remote(ProtocolError::Busy)
+                                    );
                                     runtime.control_failures =
                                         runtime.control_failures.saturating_add(1);
+                                    next_control_delay = if is_busy {
+                                        Duration::from_millis(50)
+                                    } else {
+                                        retry_delay(runtime.control_failures)
+                                    };
                                     if tag.kind == WorkKind::Start
                                         && let Some(job_id) = tag.job_id
                                         && let Some(job) = service.storage.get_job(job_id)?
@@ -1422,7 +1492,7 @@ impl RuntimeState {
                             }
                             _ => {}
                         }
-                        runtime.next_control_at = now + retry_delay(runtime.control_failures);
+                        runtime.next_control_at = now + next_control_delay;
                     }
                     _ => {}
                 }
@@ -1493,6 +1563,7 @@ impl RuntimeState {
         match probe.status {
             Some(Ok(ResponseBody::Execution(status))) => {
                 let id = NodeId::new(node_id.to_owned()).expect("validated node ID");
+                let terminal_log_sync = status.terminal_state.is_some() && status.log_sync_pending;
                 let (online, occupied) = service.reconcile_status(&id, status)?;
                 runtime.status = Some(NodeStatusCache {
                     online,
@@ -1501,7 +1572,12 @@ impl RuntimeState {
                 });
                 runtime.probe_failures = 0;
                 runtime.last_probe_error = None;
-                runtime.next_probe_at = received_at + probe_delay(probe_interval, occupied);
+                runtime.next_probe_at = received_at
+                    + if terminal_log_sync {
+                        Duration::from_millis(50)
+                    } else {
+                        probe_delay(probe_interval, occupied)
+                    };
                 if online && !occupied {
                     service
                         .idle_since
@@ -2601,7 +2677,11 @@ impl RuntimeState {
             let Some(pending) = snapshot.pending_start.clone() else {
                 continue;
             };
-            if snapshot.in_flight.is_some() || !snapshot.fenced || now < snapshot.next_control_at {
+            if snapshot.in_flight.is_some_and(|operation| {
+                matches!(operation.kind, WorkKind::Start | WorkKind::Cancel)
+            }) || !snapshot.fenced
+                || now < snapshot.next_control_at
+            {
                 continue;
             }
             let Some(current) = service.storage.get_job(pending.id)? else {
@@ -2654,12 +2734,6 @@ impl RuntimeState {
             );
             let worker_tag = tag.clone();
             let transport = Arc::clone(&service.transport);
-            let operation = Operation::StartJob {
-                controller: service.epoch,
-                start_token,
-                job_id: current.id,
-                spec: current.spec.clone(),
-            };
             let staged_snapshot = current
                 .spec
                 .snapshot
@@ -2691,12 +2765,40 @@ impl RuntimeState {
                     continue;
                 }
             };
+            let (inline_snapshot_hex, staged_snapshot) = match staged_snapshot {
+                Some((upload, bytes)) if bytes.len() <= MAX_INLINE_JOB_SNAPSHOT_BYTES => {
+                    if upload.snapshot.size_bytes != bytes.len() as u64
+                        || macluster_protocol::framing::sha256_hex(&bytes)
+                            .ok()
+                            .as_deref()
+                            != Some(upload.snapshot.sha256.as_str())
+                    {
+                        let error =
+                            "local job snapshot does not match its recorded digest".to_owned();
+                        if let Some(runtime) = self.nodes.get_mut(&node_id) {
+                            runtime.next_control_at = now + retry_delay(1);
+                        }
+                        service
+                            .storage
+                            .set_waiting_reason(current.id, Some(error.clone()))?;
+                        eprintln!("macluster: job {} Start is deferred: {error}", current.id);
+                        continue;
+                    }
+                    (Some(hex_encode(&bytes)), None)
+                }
+                other => (None, other),
+            };
+            let operation = Operation::StartJob {
+                controller: service.epoch,
+                start_token,
+                job_id: current.id,
+                spec: current.spec.clone(),
+                inline_snapshot_hex,
+            };
             let controller = service.epoch;
             let worker_node = node_config.clone();
-            if self.control_pool.try_spawn(move || WorkerCompletion {
-                received_at: Instant::now(),
-                tag: worker_tag,
-                result: WorkerResult::Control((|| {
+            if self.control_pool.try_spawn(move || {
+                let result = WorkerResult::Control((|| {
                     if let Some((upload, bytes)) = staged_snapshot {
                         stage_job_snapshot_with_transport(
                             transport.as_ref(),
@@ -2709,7 +2811,12 @@ impl RuntimeState {
                         .map_err(TransportError::Io)?;
                     }
                     transport.call(&node, &worker_node, operation)
-                })()),
+                })());
+                WorkerCompletion {
+                    received_at: Instant::now(),
+                    tag: worker_tag,
+                    result,
+                }
             }) && let Some(runtime) = self.nodes.get_mut(&node_id)
             {
                 runtime.pending_start = None;
@@ -2730,24 +2837,43 @@ impl RuntimeState {
         jobs: &[JobRecord],
         queues: &[String],
     ) {
-        if !self.share_ready(Instant::now()) || queues.is_empty() {
+        let now = Instant::now();
+        if !self.share_ready(now) || queues.is_empty() {
             return;
         }
-        let pending_heads = pending_queue_heads(jobs);
+        let mut pending_by_queue: HashMap<&str, Vec<&JobRecord>> = HashMap::new();
+        for job in jobs
+            .iter()
+            .filter(|job| job.state == JobState::Pending && job.snapshot_sync_pending)
+        {
+            pending_by_queue
+                .entry(job.spec.queue.as_str())
+                .or_default()
+                .push(job);
+        }
+        for queue_jobs in pending_by_queue.values_mut() {
+            queue_jobs.sort_by_key(|job| job.id);
+        }
         let cursor = self.queue_cursor % queues.len();
-        for offset in 0..queues.len() {
-            let queue = &queues[(cursor + offset) % queues.len()];
-            let Some(&head_index) = pending_heads.get(queue) else {
-                continue;
-            };
-            let Some(head) = jobs.get(head_index).filter(|job| job.snapshot_sync_pending) else {
-                continue;
-            };
+        let mut candidates = Vec::new();
+        let max_depth = pending_by_queue.values().map(Vec::len).max().unwrap_or(0);
+        for depth in 0..max_depth {
+            for offset in 0..queues.len() {
+                let queue = queues[(cursor + offset) % queues.len()].as_str();
+                if let Some(job) = pending_by_queue.get(queue).and_then(|list| list.get(depth)) {
+                    candidates.push(*job);
+                }
+            }
+        }
+        for head in candidates {
+            if self.snapshot_in_flight.len() >= SNAPSHOT_WORKERS {
+                break;
+            }
             if self.snapshot_in_flight.contains_key(&head.id)
                 || self
                     .snapshot_retry
                     .get(&head.id)
-                    .is_some_and(|retry| Instant::now() < retry.retry_at)
+                    .is_some_and(|retry| now < retry.retry_at)
             {
                 continue;
             }
@@ -2767,15 +2893,15 @@ impl RuntimeState {
                 .get(service.config.storage_server.as_str())
                 .is_some_and(|node| node.transport == Transport::Local);
             let spawned = if local_storage {
-                let state_dir = service.storage.root().to_path_buf();
-                let shared_root = service.config.shared_root.clone();
+                let Some(snapshot) = head.spec.snapshot.clone() else {
+                    continue;
+                };
+                let source = service.storage.snapshot_path(&snapshot);
+                let job_dir = head
+                    .spec
+                    .shared_job_dir(&service.config.shared_root, job_id);
                 self.snapshot_pool.try_spawn(move || {
-                    let result = crate::publish_snapshot_bounded(
-                        &state_dir,
-                        job_id,
-                        &shared_root,
-                        Duration::from_secs(10),
-                    );
+                    let result = publish_local_snapshot_direct(&source, &job_dir, &snapshot);
                     WorkerCompletion {
                         tag,
                         received_at: Instant::now(),
@@ -2964,49 +3090,48 @@ impl RuntimeState {
                 .storage
                 .set_waiting_reason(head.id, waiting_reason)?;
             jobs[head_index] = updated;
-            let Some(dispatch) = next_dispatch(&queue, &queue_config, &jobs, &availability) else {
-                continue;
-            };
-            let Some(dispatch_index) = jobs
-                .iter()
-                .position(|job| job.id == dispatch.job_id && job.state == JobState::Pending)
-            else {
-                continue;
-            };
-            let reserved = match service
-                .storage
-                .reserve_job(dispatch.job_id, dispatch.node_id.clone())
-            {
-                Ok(job) => job,
-                Err(SubmitError::NodeBusy(_)) => {
-                    if let Some(node) = availability
-                        .iter_mut()
-                        .find(|node| node.id == dispatch.node_id)
-                    {
-                        node.occupied = true;
+            while let Some(dispatch) = next_dispatch(&queue, &queue_config, &jobs, &availability) {
+                let Some(dispatch_index) = jobs
+                    .iter()
+                    .position(|job| job.id == dispatch.job_id && job.state == JobState::Pending)
+                else {
+                    break;
+                };
+                let reserved = match service
+                    .storage
+                    .reserve_job(dispatch.job_id, dispatch.node_id.clone())
+                {
+                    Ok(job) => job,
+                    Err(SubmitError::NodeBusy(_)) => {
+                        if let Some(node) = availability
+                            .iter_mut()
+                            .find(|node| node.id == dispatch.node_id)
+                        {
+                            node.occupied = true;
+                        }
+                        continue;
                     }
-                    continue;
+                    Err(SubmitError::InvalidTransition(_, _, _)) => {
+                        jobs = service.storage.list_reconcile_jobs()?;
+                        pending_heads = pending_queue_heads(&jobs);
+                        break;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                jobs[dispatch_index] = reserved.clone();
+                if let Some(node) = availability
+                    .iter_mut()
+                    .find(|node| node.id == dispatch.node_id)
+                {
+                    node.occupied = true;
                 }
-                Err(SubmitError::InvalidTransition(_, _, _)) => {
-                    jobs = service.storage.list_reconcile_jobs()?;
-                    pending_heads = pending_queue_heads(&jobs);
-                    continue;
+                if let Some(runtime) = self.nodes.get_mut(dispatch.node_id.as_str()) {
+                    runtime.generation = runtime.generation.wrapping_add(1);
+                    runtime.status = None;
+                    runtime.pending_start = Some(reserved);
+                    runtime.next_probe_at = now;
+                    service.idle_since.remove(dispatch.node_id.as_str());
                 }
-                Err(error) => return Err(error.into()),
-            };
-            jobs[dispatch_index] = reserved.clone();
-            if let Some(node) = availability
-                .iter_mut()
-                .find(|node| node.id == dispatch.node_id)
-            {
-                node.occupied = true;
-            }
-            if let Some(runtime) = self.nodes.get_mut(dispatch.node_id.as_str()) {
-                runtime.generation = runtime.generation.wrapping_add(1);
-                runtime.status = None;
-                runtime.pending_start = Some(reserved);
-                runtime.next_probe_at = now;
-                service.idle_since.remove(dispatch.node_id.as_str());
             }
         }
         self.queue_cursor = (cursor + 1) % queues.len();
@@ -3036,10 +3161,9 @@ impl RuntimeState {
                 let busy = !status_fresh
                     || status.is_none_or(|status| status.occupied)
                     || runtime.is_some_and(|runtime| {
-                        runtime
-                            .in_flight
-                            .is_some_and(|operation| operation.kind != WorkKind::Probe)
-                            || runtime.pending_start.is_some()
+                        runtime.in_flight.is_some_and(|operation| {
+                            matches!(operation.kind, WorkKind::Start | WorkKind::Cancel)
+                        }) || runtime.pending_start.is_some()
                     });
                 let requires_health = config.transport == Transport::Local
                     || config.machine_uuid.is_some()
@@ -4344,7 +4468,7 @@ transport = "ssh"
         assert_eq!(probe_delay(interval, true), interval);
         assert_eq!(probe_delay(interval, false), IDLE_NODE_PROBE_INTERVAL);
         assert_eq!(IDLE_NODE_PROBE_INTERVAL, Duration::from_secs(5));
-        assert_eq!(NODE_STATUS_TTL, Duration::from_secs(6));
+        assert_eq!(NODE_STATUS_TTL, Duration::from_secs(15));
     }
 
     #[test]

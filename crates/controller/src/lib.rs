@@ -543,6 +543,7 @@ impl<T: NodeTransport> ControllerService<T> {
                     start_token: token,
                     job_id: reserved.id,
                     spec: reserved.spec.clone(),
+                    inline_snapshot_hex: None,
                 };
                 // An ambiguous SSH failure retains STARTING and the same token.
                 let _ = self

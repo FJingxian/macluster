@@ -7,6 +7,7 @@ use thiserror::Error;
 pub struct SubmitOptions {
     pub interactive: bool,
     pub verbose: bool,
+    pub stage_output: bool,
     pub queue: Option<QueueName>,
     pub node: Option<NodeId>,
     pub name: Option<String>,
@@ -89,6 +90,7 @@ pub fn merge_submit_options(declarations: SubmitOptions, cli: SubmitOptions) -> 
     SubmitOptions {
         interactive: cli.interactive,
         verbose: declarations.verbose || cli.verbose,
+        stage_output: declarations.stage_output || cli.stage_output,
         queue: cli.queue.or(declarations.queue),
         node: cli.node.or(declarations.node),
         name: cli.name.or(declarations.name),
@@ -135,6 +137,7 @@ fn parse_options(args: Vec<String>, declarations_only: bool) -> Result<SubmitOpt
         match argument.as_str() {
             "-Is" if !declarations_only => options.interactive = true,
             "-v" | "--verbose" => options.verbose = true,
+            "--stage-output" if !declarations_only => options.stage_output = true,
             "-q" | "--queue" => {
                 let raw = takes_value(argument, &mut index)?;
                 options.queue =
@@ -216,6 +219,9 @@ fn parse_options(args: Vec<String>, declarations_only: bool) -> Result<SubmitOpt
         match positionals.as_slice() {
             [] => {}
             [script] => options.script = Some(PathBuf::from(script)),
+            command if options.stage_output => {
+                options.wrap = Some(quote_argv_with_output_dir(command))
+            }
             command => options.wrap = Some(quote_argv(command)),
         }
     }
@@ -226,6 +232,43 @@ pub(crate) fn quote_argv(arguments: &[String]) -> String {
     arguments
         .iter()
         .map(|argument| format!("'{}'", argument.replace('\'', "'\\''")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn quote_argv_with_output_dir(arguments: &[String]) -> String {
+    arguments
+        .iter()
+        .map(|argument| {
+            let patterns = ["$MCLUSTER_OUTPUT_DIR", "${MCLUSTER_OUTPUT_DIR}"];
+            if !patterns
+                .into_iter()
+                .any(|pattern| argument.contains(pattern))
+            {
+                return format!("'{}'", argument.replace('\'', "'\\''"));
+            }
+            let mut output = String::new();
+            let mut rest = argument.as_str();
+            loop {
+                let Some((position, pattern)) = patterns
+                    .into_iter()
+                    .filter_map(|pattern| rest.find(pattern).map(|position| (position, pattern)))
+                    .min_by_key(|(position, _)| *position)
+                else {
+                    break;
+                };
+                let (prefix, remaining) = rest.split_at(position);
+                if !prefix.is_empty() {
+                    output.push_str(&format!("'{}'", prefix.replace('\'', "'\\''")));
+                }
+                output.push_str("\"$MCLUSTER_OUTPUT_DIR\"");
+                rest = &remaining[pattern.len()..];
+            }
+            if !rest.is_empty() {
+                output.push_str(&format!("'{}'", rest.replace('\'', "'\\''")));
+            }
+            output
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }

@@ -33,6 +33,32 @@ const MAX_PENDING_BYTES: usize = 1024 * 1024;
 const EVENT_INPUT: u8 = 1;
 const EVENT_RESIZE: u8 = 2;
 
+#[cfg(test)]
+static TEST_ENVIRONMENT_PREPARE_DELAYS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<u64, Duration>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(super) fn delay_test_environment_prepare(job_id: u64) {
+    let delay = TEST_ENVIRONMENT_PREPARE_DELAYS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&job_id);
+    if let Some(delay) = delay {
+        thread::sleep(delay);
+    }
+}
+
+#[cfg(test)]
+fn set_test_environment_prepare_delay(job_id: u64, delay: Duration) {
+    TEST_ENVIRONMENT_PREPARE_DELAYS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(job_id, delay);
+}
+
 pub(super) fn serve_attach_stdio<R, W>(
     input: &mut R,
     output: &mut W,
@@ -460,17 +486,10 @@ fn run_authorized_with_attach_timeout(
     fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
 
-    // Prepare the inherited task environment while the login node is opening
-    // the interactive SSH attachment. Environment setup can involve SDK and
-    // shared toolchain metadata checks; overlapping it with the handshake
-    // keeps the delay out of the user's prompt without starting the task early.
-    let task_command = build_interactive_command(state_dir, job_id, &record)?;
-    let gate_path = local_dir.join(format!(".task-gate-{}", Id128::random()));
-    let mut command = super::gated_task_command(task_command, &gate_path);
-    super::configure_task_environment(&mut command, job_id, &record)?;
-
-    // Do not start user code before the authorized terminal has attached. This
-    // prevents short commands from exiting before msub receives their output.
+    // Do not start user code, or even prepare its multi-second toolchain/cache
+    // environment, before the authorized terminal has attached. The client
+    // handshake has a short timeout, while cache seeding and SDK discovery may
+    // legitimately take longer after a prior task releases the node.
     let (mut attachment, initial_window) =
         match wait_for_attachment(&listener, job_id, token, state_dir, attach_timeout)? {
             Some(attachment) => attachment,
@@ -487,6 +506,54 @@ fn run_authorized_with_attach_timeout(
                 return Ok(());
             }
         };
+
+    let task_command = match build_interactive_command(state_dir, job_id, &record) {
+        Ok(command) => command,
+        Err(error) => {
+            let message = format!("\r\nmacluster: could not prepare interactive task: {error}\r\n");
+            let _ = attachment.write_all(message.as_bytes());
+            let _ = fs::remove_file(&socket_path);
+            let _ = fs::remove_file(&stdout_local);
+            let _ = fs::remove_file(&stderr_local);
+            return super::fail_record(
+                state_dir,
+                record,
+                &format!("could not prepare interactive task: {error}"),
+            );
+        }
+    };
+    let gate_path = local_dir.join(format!(".task-gate-{}", Id128::random()));
+    let mut command = super::gated_task_command(task_command, &gate_path);
+    if let Err(error) = super::configure_task_environment(&mut command, job_id, &record) {
+        let message = format!("\r\nmacluster: could not prepare task environment: {error}\r\n");
+        let _ = attachment.write_all(message.as_bytes());
+        let _ = fs::remove_file(&socket_path);
+        let _ = fs::remove_file(&stdout_local);
+        let _ = fs::remove_file(&stderr_local);
+        return super::fail_record(
+            state_dir,
+            record,
+            &format!("could not prepare task environment: {error}"),
+        );
+    }
+    let latest = crate::active_record(state_dir, job_id, token)?;
+    if latest.terminal() || latest.termination_cause.is_some() {
+        if latest.termination_cause.is_some() {
+            crate::finalize_active_with_log_sync(
+                state_dir,
+                job_id,
+                token,
+                latest.termination_cause.unwrap_or(JobState::Cancelled),
+                None,
+                latest.end_reason,
+                false,
+            )?;
+        }
+        let _ = fs::remove_file(&socket_path);
+        let _ = fs::remove_file(&stdout_local);
+        let _ = fs::remove_file(&stderr_local);
+        return Ok(());
+    }
     attachment.set_nonblocking(true)?;
 
     let (mut master, slave) = create_pty_with_size(initial_window.0, initial_window.1)?;
@@ -2021,6 +2088,60 @@ mod tests {
             "attach rejected a valid delayed handshake (sent={sent_remaining}, read={read_response}, response={response:?})"
         );
         assert!(output.contains("VALUE:go"), "{output}");
+    }
+
+    #[test]
+    fn environment_preparation_does_not_block_the_attach_acknowledgement() {
+        let (root, state_dir, token) = ready_interactive_state(Some("echo READY; exit 0\n"), None);
+        set_test_environment_prepare_delay(1, Duration::from_millis(400));
+        let runner = run_in_thread(state_dir.clone(), token);
+        let socket = state_dir.join("jobs/1/pty.sock");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut attachment = loop {
+            match UnixStream::connect(&socket) {
+                Ok(stream) => break stream,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        || error.kind() == std::io::ErrorKind::ConnectionRefused =>
+                {
+                    assert!(Instant::now() < deadline, "PTY socket was not created");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("could not connect to PTY socket: {error}"),
+            }
+        };
+        attachment.write_all(ATTACH_MAGIC).unwrap();
+        attachment.write_all(&1_u64.to_be_bytes()).unwrap();
+        attachment.write_all(&24_u16.to_be_bytes()).unwrap();
+        attachment.write_all(&80_u16.to_be_bytes()).unwrap();
+        attachment.write_all(token.to_string().as_bytes()).unwrap();
+        attachment
+            .set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        let mut response = [1_u8; 1];
+        let acknowledged = attachment.read_exact(&mut response).is_ok() && response == [0];
+        if acknowledged {
+            attachment.set_read_timeout(None).unwrap();
+            let mut output = Vec::new();
+            attachment.read_to_end(&mut output).unwrap();
+            assert!(String::from_utf8_lossy(&output).contains("READY"));
+        } else {
+            drop(attachment);
+            crate::mark_termination_cause(
+                &state_dir,
+                1,
+                token,
+                JobState::Cancelled,
+                "test attach acknowledgement timed out",
+            )
+            .unwrap();
+        }
+        runner.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(
+            acknowledged,
+            "environment preparation delayed the PTY attach acknowledgement"
+        );
     }
 
     #[test]

@@ -50,6 +50,25 @@ fn verbose_task_logging_is_opt_in() {
 }
 
 #[test]
+fn staged_output_is_opt_in_and_preserves_task_arguments() {
+    let options = parse_submit_args([
+        "--stage-output",
+        "-Is",
+        "jx",
+        "gwas",
+        "-o",
+        "$MCLUSTER_OUTPUT_DIR/result",
+    ])
+    .unwrap();
+    assert!(options.stage_output);
+    assert!(options.interactive);
+    assert_eq!(
+        options.wrap.as_deref(),
+        Some("'jx' 'gwas' '-o' \"$MCLUSTER_OUTPUT_DIR\"'/result'")
+    );
+}
+
+#[test]
 fn core_and_memory_request_flags_are_rejected_explicitly() {
     assert!(matches!(
         parse_submit_args(["-q", "mini01", "-n", "4", "job.sh"]),

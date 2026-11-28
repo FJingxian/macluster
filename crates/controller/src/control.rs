@@ -20,8 +20,8 @@ use macluster_protocol::{
         ClientShareDescriptor, ControlCommand, ControlError, ControlErrorCode, ControlPayload,
         ControlRequest, ControllerHello, ControllerLifecycle, JobPage,
         MAX_CONTROL_COMPATIBILITY_NODES, MAX_CONTROL_JOB_PAGE, MAX_CONTROL_MONITOR_NODES,
-        MAX_CONTROL_MONITOR_SUBSCRIPTION_NODES, MAX_CONTROL_SNAPSHOT_CHUNK_BYTES, MaintenanceScope,
-        MaintenanceTicket, QueueSummary,
+        MAX_CONTROL_MONITOR_SUBSCRIPTION_NODES, MAX_CONTROL_SNAPSHOT_CHUNK_BYTES,
+        MAX_INLINE_SNAPSHOT_BYTES, MaintenanceScope, MaintenanceTicket, QueueSummary,
     },
     framing::{ChunkAssembler, MAX_SNAPSHOT_BYTES},
     identifiers::{Id128, NodeId},
@@ -544,8 +544,41 @@ impl ControlApi {
                 self.uploads.remove(&(client_session, upload_id));
                 Ok(ControlPayload::SnapshotProgress { offset: 0 })
             }
-            ControlCommand::Submit { request_id, spec } => {
+            ControlCommand::Submit {
+                request_id,
+                spec,
+                inline_snapshot,
+            } => {
                 self.require_submission_allowed(&spec)?;
+                if let Some(bytes) = inline_snapshot {
+                    self.require_snapshot_upload_allowed()?;
+                    if bytes.len() > MAX_INLINE_SNAPSHOT_BYTES {
+                        return Err(invalid_request(
+                            "inline script exceeds the 64 KiB limit; use chunked upload",
+                        ));
+                    }
+                    let expected = spec.snapshot.as_ref().ok_or_else(|| {
+                        invalid_request("inline snapshot provided without snapshot metadata")
+                    })?;
+                    if bytes.len() as u64 != expected.size_bytes {
+                        return Err(invalid_request(
+                            "inline script size does not match snapshot metadata",
+                        ));
+                    }
+                    let actual_sha = macluster_protocol::framing::sha256_hex(&bytes)
+                        .map_err(|error| invalid_request(error.to_string()))?;
+                    if actual_sha != expected.sha256 {
+                        return Err(invalid_request(
+                            "inline script digest does not match snapshot metadata",
+                        ));
+                    }
+                    let staged = self.storage.stage_snapshot(&bytes).map_err(storage_error)?;
+                    if staged != *expected {
+                        return Err(invalid_request(
+                            "staged inline snapshot does not match snapshot metadata",
+                        ));
+                    }
+                }
                 let record = admit_submission(&self.storage, &self.config, request_id, spec)
                     .map_err(admission_error)?;
                 Ok(ControlPayload::Submission(record))
@@ -990,7 +1023,11 @@ mod tests {
                 namespace: config.share_uuid.clone(),
                 uid: unsafe { libc::geteuid() },
                 build_id: "test".into(),
-                capabilities: vec!["agent.compatibility.v1".into(), "monitor.v1".into()],
+                capabilities: vec![
+                    macluster_protocol::control::INLINE_SNAPSHOT_FEATURE.into(),
+                    "agent.compatibility.v1".into(),
+                    "monitor.v1".into(),
+                ],
                 controller_epoch: ControllerEpoch {
                     controller_uuid: ControllerUuid::random(),
                     epoch: 1,
@@ -1359,6 +1396,7 @@ mod tests {
                 request(ControlCommand::Submit {
                     request_id: RequestId(Id128::random()),
                     spec: fixture.job_spec(&config, None),
+                    inline_snapshot: None,
                 }),
             )
             .unwrap_err();
@@ -1380,6 +1418,7 @@ mod tests {
                 request(ControlCommand::Submit {
                     request_id: RequestId(Id128::random()),
                     spec: fixture.job_spec(&config, Some("worker-a".parse().unwrap())),
+                    inline_snapshot: None,
                 }),
             )
             .unwrap_err();
@@ -1391,6 +1430,7 @@ mod tests {
                 request(ControlCommand::Submit {
                     request_id: RequestId(Id128::random()),
                     spec: fixture.job_spec(&config, None),
+                    inline_snapshot: None,
                 }),
             )
             .unwrap();

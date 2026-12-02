@@ -398,9 +398,10 @@ fn write_atomic(path: &Path, state: &LivenessFile) -> io::Result<()> {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&temporary)?;
-        serde_json::to_writer(&mut file, state)
+        let mut payload = serde_json::to_vec(state)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
-        file.write_all(b"\n")?;
+        payload.push(b'\n');
+        file.write_all(&payload)?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;
         File::open(directory)?.sync_all()?;

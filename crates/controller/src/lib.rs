@@ -21,7 +21,7 @@ pub use ipc::{
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs, io,
-    os::unix::{fs::OpenOptionsExt, io::AsRawFd},
+    os::unix::{fs::OpenOptionsExt, io::AsRawFd, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
@@ -971,15 +971,20 @@ pub(crate) fn agent_build_waiting_reason(
     })
 }
 
+pub(crate) fn canonical_current_exe() -> io::Result<PathBuf> {
+    let executable = std::env::current_exe()?;
+    Ok(fs::canonicalize(&executable).unwrap_or(executable))
+}
+
 pub fn verify_shared_storage(config: &ClusterConfig) -> bool {
     let Some(server) = config.nodes.get(config.storage_server.as_str()) else {
         return false;
     };
-    let Ok(executable) = std::env::current_exe() else {
+    let Ok(executable) = canonical_current_exe() else {
         return false;
     };
     let mut command = Command::new(executable);
-    command.args([
+    command.arg0("macluster").args([
         "internal",
         "primary-share-check",
         "--root",
@@ -1020,9 +1025,10 @@ pub fn publish_snapshot_bounded(
     shared_root: &Path,
     timeout: Duration,
 ) -> Result<(), String> {
-    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    let executable = canonical_current_exe().map_err(|error| error.to_string())?;
     let mut command = Command::new(executable);
     command
+        .arg0("macluster")
         .arg("--state-dir")
         .arg(state_dir)
         .args(["internal", "publish-snapshot", "--job-id"])

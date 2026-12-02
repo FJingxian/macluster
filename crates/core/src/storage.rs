@@ -152,6 +152,7 @@ impl ReadOnlyJobStore {
         let root = root.as_ref().canonicalize()?;
         let database = root.join("controller.sqlite3");
         let connection = Connection::open_read_only(&database, 500)?;
+        let _ = connection.exec("PRAGMA cache_size=-4000;");
         let version = connection.query_text(
             "SELECT value FROM schema_meta WHERE key='schema_version'",
             None,
@@ -183,8 +184,30 @@ impl ReadOnlyJobStore {
         shared_root: &Path,
         namespace: Id128,
     ) -> Result<u64, SubmitError> {
-        let jobs = self.list_jobs(None)?;
-        job_storage_bytes(&self.root, shared_root, namespace, &jobs)
+        let state_root = self.root.canonicalize()?;
+        let shared_root = shared_root.canonicalize()?;
+        let jobs_dir = shared_root.join("jobs");
+        let managed_root = jobs_dir.join(namespace.to_string());
+        let mut bytes = safe_tree_size(&shared_root, &managed_root)?;
+        if let Ok(entries) = fs::read_dir(&jobs_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(job_id) = name.to_str().and_then(|s| s.parse::<u64>().ok()) else {
+                    continue;
+                };
+                if let Some(job) = self.get_job(job_id)?
+                    && job.spec.storage_namespace.is_none()
+                {
+                    bytes = bytes.saturating_add(safe_tree_size(&shared_root, &entry.path())?);
+                }
+            }
+        }
+        bytes = bytes.saturating_add(safe_tree_size(&state_root, &state_root.join("snapshots"))?);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = state_root.join(format!("controller.sqlite3{suffix}"));
+            bytes = bytes.saturating_add(file_size_if_present(&path)?);
+        }
+        Ok(bytes)
     }
 
     pub fn list_jobs(&self, state: Option<JobState>) -> Result<Vec<JobRecord>, SubmitError> {
@@ -356,8 +379,9 @@ impl Storage {
         let db_path = root.join("controller.sqlite3");
         let connection = Connection::open(&db_path)?;
         fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600))?;
-        connection
-            .exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
+        connection.exec(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-4000;",
+        )?;
         // Serialize schema discovery with creation and migrations. A caller
         // waiting here will inspect the committed schema after the first
         // opener finishes instead of racing to create it from a stale view.
@@ -518,6 +542,8 @@ impl Storage {
              CREATE INDEX IF NOT EXISTS jobs_state_id ON jobs(state, id DESC);
              CREATE INDEX IF NOT EXISTS jobs_queue_state ON jobs(queue, state);
              CREATE INDEX IF NOT EXISTS jobs_queue_work ON jobs(queue, id) WHERE state IN ('PENDING','STARTING','RUNNING','CANCELLING') OR log_sync_pending=1;
+             CREATE INDEX IF NOT EXISTS jobs_reconcile_work ON jobs(id DESC) WHERE state IN ('PENDING','STARTING','RUNNING','CANCELLING') OR log_sync_pending=1;
+             CREATE INDEX IF NOT EXISTS jobs_node_reconcile ON jobs(assigned_node, id DESC) WHERE state IN ('STARTING','RUNNING','CANCELLING') OR log_sync_pending=1;
              CREATE INDEX IF NOT EXISTS jobs_monitor_pending ON jobs(requested_node, queue) WHERE state='PENDING';"
         )?;
         connection.exec("CREATE UNIQUE INDEX IF NOT EXISTS active_node_occupation ON jobs(assigned_node) WHERE assigned_node IS NOT NULL AND state IN ('STARTING','RUNNING','CANCELLING');")?;
@@ -2201,6 +2227,8 @@ mod schema_migration_tests {
         connection
             .exec(
                 "DROP INDEX IF EXISTS jobs_monitor_pending;
+                 DROP INDEX IF EXISTS jobs_node_reconcile;
+                 DROP INDEX IF EXISTS jobs_reconcile_work;
                  DROP INDEX IF EXISTS jobs_queue_work;
                  DROP INDEX IF EXISTS jobs_queue_state;
                  ALTER TABLE jobs DROP COLUMN requested_node;
@@ -2442,6 +2470,32 @@ mod schema_migration_tests {
                 .iter()
                 .any(|detail| detail.contains("jobs_queue_state")),
             "{queue_plan:?}"
+        );
+        let reconcile_plan = storage
+            .connection
+            .query_texts_column(
+                "EXPLAIN QUERY PLAN SELECT payload_json FROM jobs WHERE assigned_node='mini01-a' AND (state IN ('STARTING','RUNNING','CANCELLING') OR log_sync_pending=1) ORDER BY CASE WHEN state IN ('STARTING','RUNNING','CANCELLING') THEN 0 ELSE 1 END,id DESC LIMIT 1",
+                3,
+            )
+            .unwrap();
+        assert!(
+            reconcile_plan
+                .iter()
+                .any(|detail| detail.contains("jobs_node_reconcile")),
+            "{reconcile_plan:?}"
+        );
+        let list_reconcile_plan = storage
+            .connection
+            .query_texts_column(
+                "EXPLAIN QUERY PLAN SELECT payload_json FROM jobs WHERE state IN ('PENDING','STARTING','RUNNING','CANCELLING') OR log_sync_pending=1 ORDER BY id DESC",
+                3,
+            )
+            .unwrap();
+        assert!(
+            list_reconcile_plan
+                .iter()
+                .any(|detail| detail.contains("jobs_reconcile_work")),
+            "{list_reconcile_plan:?}"
         );
         storage.mark_running(record.id).unwrap();
         storage

@@ -63,15 +63,15 @@ const NODE_STALE_AGENT_RETRY: Duration = Duration::from_secs(30);
 const MAINTENANCE_HOST_UNREACHABLE_TTL: Duration = Duration::from_secs(30);
 const NFS_RECONCILE_LOG_INTERVAL: Duration = Duration::from_secs(300);
 const SMB_RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
-const SHARE_HEALTH_TTL: Duration = Duration::from_secs(10);
-const SHARE_HEALTH_REFRESH_INTERVAL: Duration = Duration::from_secs(7);
+const SHARE_HEALTH_TTL: Duration = Duration::from_secs(30);
+const SHARE_HEALTH_REFRESH_INTERVAL: Duration = Duration::from_secs(25);
 const SHARE_HEALTH_REFRESH_GRACE: Duration = Duration::from_secs(5);
 const SHARE_HEALTH_RETRY: Duration = Duration::from_secs(5);
 const MAX_WORK_RESULT_AGE: Duration = Duration::from_secs(12);
 const MAX_NFS_RECONCILE_RESULT_AGE: Duration = Duration::from_secs(180);
 const MAX_IDLE_RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
 const JOB_STORAGE_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
-const JOB_STORAGE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+const JOB_STORAGE_SWEEP_INTERVAL: Duration = Duration::from_secs(300);
 
 static SMB_CLEANUP_RETRY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LEGACY_SMB_DISCOVERY_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -255,6 +255,7 @@ struct NodeHealthCache {
 
 struct NodeRuntime {
     generation: u64,
+    storage_only: bool,
     in_flight: Option<InFlightNodeOperation>,
     fenced: bool,
     status: Option<NodeStatusCache>,
@@ -281,6 +282,7 @@ impl NodeRuntime {
     fn new(now: Instant) -> Self {
         Self {
             generation: 0,
+            storage_only: false,
             in_flight: None,
             fenced: false,
             status: None,
@@ -795,6 +797,17 @@ impl RuntimeState {
         let configured_nodes = service.config.nodes.len().max(1);
         let probe_workers = PROBE_WORKERS.min(configured_nodes);
         let control_workers = CONTROL_WORKERS.min(configured_nodes);
+        let snapshot_workers = SNAPSHOT_WORKERS.min(configured_nodes.max(2));
+        let smb_reconcile_workers = if service
+            .config
+            .shares
+            .values()
+            .any(|share| share.protocol == macluster_core::storage_uri::StorageProtocol::Smb)
+        {
+            SMB_RECONCILE_WORKERS
+        } else {
+            1
+        };
         let persisted_liveness =
             match crate::liveness::read(service.storage.root(), &service.config.share_uuid) {
                 Ok(records) => records,
@@ -824,6 +837,7 @@ impl RuntimeState {
                 .iter()
                 .map(|(id, config)| {
                     let mut runtime = NodeRuntime::new(now);
+                    runtime.storage_only = config.transport == Transport::Storage;
                     if let Some(record) = persisted_liveness.get(id)
                         && record.identity_key.eq_ignore_ascii_case(
                             config
@@ -854,8 +868,8 @@ impl RuntimeState {
                 signal.clone(),
             )?,
             smb_reconcile_pool: WorkerPool::new(
-                SMB_RECONCILE_WORKERS,
-                SMB_RECONCILE_WORKERS * WORK_QUEUE_FACTOR,
+                smb_reconcile_workers,
+                smb_reconcile_workers * WORK_QUEUE_FACTOR,
                 signal.clone(),
             )?,
             share_pool: WorkerPool::new(
@@ -864,8 +878,8 @@ impl RuntimeState {
                 signal.clone(),
             )?,
             snapshot_pool: WorkerPool::new(
-                SNAPSHOT_WORKERS,
-                SNAPSHOT_WORKERS * WORK_QUEUE_FACTOR,
+                snapshot_workers,
+                snapshot_workers * WORK_QUEUE_FACTOR,
                 signal.clone(),
             )?,
             storage_usage_pool: WorkerPool::new(1, 1, signal)?,
@@ -890,12 +904,14 @@ impl RuntimeState {
             deadline = deadline.min(self.next_share_probe);
         }
         for node in self.nodes.values() {
-            if node.in_flight.is_some() {
+            if node.storage_only || node.in_flight.is_some() {
                 continue;
             }
             deadline = deadline.min(node.next_probe_at);
-            if let Some(health) = &node.health {
-                deadline = deadline.min(if health.valid && health.ready {
+            if node.status_fresh(now)
+                && let Some(health) = &node.health
+            {
+                deadline = deadline.min(if health.valid && health.ready && health.agent_current {
                     health.sampled_at + NODE_HEALTH_TTL
                 } else {
                     health.retry_at
@@ -1062,9 +1078,13 @@ impl RuntimeState {
             service.config.nodes.contains_key(node_id) && !affected.contains(node_id)
         });
         let now = Instant::now();
-        for node_id in service.config.nodes.keys() {
-            if !self.nodes.contains_key(node_id) {
-                self.nodes.insert(node_id.clone(), NodeRuntime::new(now));
+        for (node_id, config) in &service.config.nodes {
+            if let Some(existing) = self.nodes.get_mut(node_id) {
+                existing.storage_only = config.transport == Transport::Storage;
+            } else {
+                let mut runtime = NodeRuntime::new(now);
+                runtime.storage_only = config.transport == Transport::Storage;
+                self.nodes.insert(node_id.clone(), runtime);
                 affected.insert(node_id.clone());
             }
         }
@@ -1415,6 +1435,12 @@ impl RuntimeState {
                         match completion.result {
                             WorkerResult::Control(Ok(response)) => {
                                 runtime.control_failures = 0;
+                                if tag.kind == WorkKind::Cancel {
+                                    // Yield to Status probes after CancelJob is acknowledged so
+                                    // the controller can observe terminal state instead of
+                                    // spinning on CancelJob and starving probes.
+                                    next_control_delay = Duration::from_secs(1);
+                                }
                                 if tag.kind == WorkKind::Start
                                     && let ResponseBody::Started(start) = response
                                     && start.accepted
@@ -2363,6 +2389,9 @@ impl RuntimeState {
             let Some(config) = service.config.nodes.get(id) else {
                 continue;
             };
+            if config.transport == Transport::Storage {
+                continue;
+            }
             let Some(runtime) = self.nodes.get(id) else {
                 continue;
             };
@@ -3866,14 +3895,16 @@ fn start_global_smb_cleanup_retry() {
     let Some(claim) = claim_background_worker(&SMB_CLEANUP_RETRY_ACTIVE) else {
         return;
     };
-    let Ok(executable) = std::env::current_exe() else {
+    let Ok(executable) = crate::canonical_current_exe() else {
         return;
     };
     let _ = thread::Builder::new()
         .name("macluster-smb-cleanup".into())
         .spawn(move || {
+            use std::os::unix::process::CommandExt as _;
             let _claim = claim;
             let _ = std::process::Command::new(executable)
+                .arg0("macluster")
                 .args(["internal", "smb-cleanup", "retry"])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -3886,14 +3917,16 @@ fn start_legacy_smb_discovery() {
     let Some(claim) = claim_background_worker(&LEGACY_SMB_DISCOVERY_ACTIVE) else {
         return;
     };
-    let Ok(executable) = std::env::current_exe() else {
+    let Ok(executable) = crate::canonical_current_exe() else {
         return;
     };
     let _ = thread::Builder::new()
         .name("macluster-smb-discover-legacy".into())
         .spawn(move || {
+            use std::os::unix::process::CommandExt as _;
             let _claim = claim;
             let _ = std::process::Command::new(executable)
+                .arg0("macluster")
                 .args(["internal", "smb-discover-legacy"])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -4424,13 +4457,16 @@ transport = "ssh"
     #[test]
     fn healthy_share_sample_bridges_an_overlapping_refresh_probe() {
         let now = Instant::now();
+        let within_grace = super::SHARE_HEALTH_TTL + Duration::from_secs(2);
+        let past_grace =
+            super::SHARE_HEALTH_TTL + super::SHARE_HEALTH_REFRESH_GRACE + Duration::from_secs(1);
         assert!(super::share_health_sample_usable(
-            Some((true, now - Duration::from_secs(12))),
+            Some((true, now - within_grace)),
             true,
             now,
         ));
         assert!(!super::share_health_sample_usable(
-            Some((true, now - Duration::from_secs(12))),
+            Some((true, now - within_grace)),
             false,
             now,
         ));
@@ -4440,7 +4476,7 @@ transport = "ssh"
             now,
         ));
         assert!(!super::share_health_sample_usable(
-            Some((true, now - Duration::from_secs(16))),
+            Some((true, now - past_grace)),
             true,
             now,
         ));
@@ -6743,6 +6779,20 @@ scheduler = "fifo"
             now + Duration::from_secs(2),
             "external barrier and offline submissions must be revisited within two seconds"
         );
+        // An offline node whose status is not fresh must not spin next_deadline at 25ms
+        // when its cached health retry_at is already in the past.
+        let worker = runtime.nodes.get_mut("worker").unwrap();
+        worker.status = None;
+        worker.health.as_mut().unwrap().ready = false;
+        worker.health.as_mut().unwrap().retry_at = now - Duration::from_secs(1);
+        assert_eq!(runtime.next_deadline(now), now + Duration::from_secs(2));
+
+        // A storage-only node is never probed as an Agent and must not tighten next_deadline.
+        let mut storage_node = NodeRuntime::new(now - Duration::from_secs(10));
+        storage_node.storage_only = true;
+        runtime.nodes.insert("nas".into(), storage_node);
+        assert_eq!(runtime.next_deadline(now), now + Duration::from_secs(2));
+
         runtime.nodes.get_mut("worker").unwrap().next_probe_at = now + Duration::from_millis(250);
         assert_eq!(runtime.next_deadline(now), now + Duration::from_millis(250));
 

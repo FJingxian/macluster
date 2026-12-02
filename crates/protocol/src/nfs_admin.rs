@@ -101,11 +101,56 @@ pub enum NfsMountProfile {
     #[default]
     LowLatency,
     Bulk,
+    Toolchain,
 }
 
 impl NfsMountProfile {
     pub fn is_low_latency(&self) -> bool {
         *self == Self::LowLatency
+    }
+
+    /// Returns true when a share path points to a mostly-read-only software or
+    /// toolchain tree (Homebrew, Conda/Mamba, Cargo/Rustup, etc.) that benefits
+    /// from longer NFS attribute caching (`acregmin`/`acdirmin`).
+    pub fn is_toolchain_path(path: &str) -> bool {
+        let normalized = path.trim_end_matches('/');
+        if matches!(normalized, "/opt/homebrew" | "/usr/local/Homebrew") {
+            return true;
+        }
+        let Some(name) = normalized.rsplit('/').next() else {
+            return false;
+        };
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "homebrew"
+                | ".cargo"
+                | ".rustup"
+                | "mamba"
+                | "mambaforge"
+                | "miniforge"
+                | "miniforge3"
+                | "micromamba"
+                | "miniconda"
+                | "miniconda3"
+                | "anaconda"
+                | "anaconda3"
+                | "conda"
+                | ".conda"
+                | ".pyenv"
+                | ".nvm"
+                | ".rbenv"
+                | ".sdkman"
+        )
+    }
+
+    pub fn for_share(is_external_storage: bool, mount_root: &str, source_root: &str) -> Self {
+        if is_external_storage {
+            Self::Bulk
+        } else if Self::is_toolchain_path(mount_root) || Self::is_toolchain_path(source_root) {
+            Self::Toolchain
+        } else {
+            Self::LowLatency
+        }
     }
 }
 
@@ -786,6 +831,50 @@ mod tests {
         request.validate(501).unwrap();
         assert!(validate_path("/mnt/@usb/sdb2", "NFS export path").is_ok());
         assert!(validate_path("/mnt/@usb/../sdb2", "NFS export path").is_err());
+    }
+
+    #[test]
+    fn share_profile_classifies_toolchain_external_and_data_paths() {
+        assert_eq!(
+            NfsMountProfile::for_share(false, "/opt/homebrew", "/opt/homebrew"),
+            NfsMountProfile::Toolchain
+        );
+        assert_eq!(
+            NfsMountProfile::for_share(false, "/Users/jingxianfu/mamba", "/Users/jingxianfu/mamba"),
+            NfsMountProfile::Toolchain
+        );
+        assert_eq!(
+            NfsMountProfile::for_share(
+                false,
+                "/Users/jingxianfu/.cargo",
+                "/Users/jingxianfu/.cargo"
+            ),
+            NfsMountProfile::Toolchain
+        );
+        assert_eq!(
+            NfsMountProfile::for_share(
+                false,
+                "/Users/jingxianfu/.rustup",
+                "/Users/jingxianfu/.rustup"
+            ),
+            NfsMountProfile::Toolchain
+        );
+        assert_eq!(
+            NfsMountProfile::for_share(false, "/Users/Shared/macluster", "/Users/Shared/macluster"),
+            NfsMountProfile::LowLatency
+        );
+        assert_eq!(
+            NfsMountProfile::for_share(
+                false,
+                "/Users/jingxianfu/script/JanusX",
+                "/Users/jingxianfu/script/JanusX"
+            ),
+            NfsMountProfile::LowLatency
+        );
+        assert_eq!(
+            NfsMountProfile::for_share(true, "/Volumes/wdisk", "/srv/macluster-storage"),
+            NfsMountProfile::Bulk
+        );
     }
 
     fn valid_mount_request() -> NfsAdminRequest {

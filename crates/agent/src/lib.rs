@@ -581,11 +581,11 @@ fn desired_client_nfs_mounts(
                 && share.source_root != share.mount_root)
                 .then(|| share.source_root.to_string_lossy().into_owned()),
             allow_existing_contents: share.allow_existing_contents,
-            profile: if server.transport == Transport::Storage {
-                NfsMountProfile::Bulk
-            } else {
-                NfsMountProfile::LowLatency
-            },
+            profile: NfsMountProfile::for_share(
+                server.transport == Transport::Storage,
+                &share.mount_root.to_string_lossy(),
+                &share.source_root.to_string_lossy(),
+            ),
         });
     }
     Ok(mounts)

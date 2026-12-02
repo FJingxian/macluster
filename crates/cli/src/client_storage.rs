@@ -81,11 +81,11 @@ fn mounts(descriptor: &ClientDescriptor, client_ip: &str) -> Vec<ClientMount> {
                 logical_target: share.mount_root.clone(),
                 alias_suffix: None,
                 share_uuid: share.share_uuid.clone(),
-                profile: if share.server_host == descriptor.primary_source_host {
-                    NfsMountProfile::LowLatency
-                } else {
-                    NfsMountProfile::Bulk
-                },
+                profile: NfsMountProfile::for_share(
+                    share.server_host != descriptor.primary_source_host,
+                    &share.mount_root,
+                    &share.source_root,
+                ),
             }),
     );
     mounts

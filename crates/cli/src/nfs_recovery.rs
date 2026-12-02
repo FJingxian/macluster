@@ -46,15 +46,16 @@ const MIN_EFFECTIVE_NFS_RETRANSMISSIONS: u32 = 5;
 // client-local avoids making ordinary reads and writes depend on an unreliable
 // NAS NLM/lockd service. Cross-client writes to one mutable file still require
 // scheduler-level coordination.
-pub(crate) const NFS_MOUNT_OPTIONS: &str =
-    "tcp,soft,locallocks,resvport,intr,timeo=100,retrans=5,rsize=65536,wsize=65536,readahead=32";
-pub(crate) const NFS_BULK_MOUNT_OPTIONS: &str =
-    "tcp,hard,locallocks,resvport,intr,timeo=100,retrans=10,rsize=262144,wsize=262144,readahead=32";
+pub(crate) const NFS_MOUNT_OPTIONS: &str = "tcp,soft,locallocks,resvport,intr,noatime,timeo=100,retrans=5,rsize=65536,wsize=65536,readahead=32";
+pub(crate) const NFS_BULK_MOUNT_OPTIONS: &str = "tcp,hard,locallocks,resvport,intr,noatime,timeo=100,retrans=10,rsize=262144,wsize=262144,readahead=32";
+pub(crate) const NFS_TOOLCHAIN_MOUNT_OPTIONS: &str = "tcp,soft,locallocks,resvport,intr,noatime,timeo=100,retrans=5,rsize=65536,wsize=65536,readahead=32,acregmin=60,acregmax=300,acdirmin=60,acdirmax=300";
+const MIN_TOOLCHAIN_ATTR_CACHE_SECS: u32 = 60;
 
 pub(crate) fn nfs_mount_options(profile: NfsMountProfile) -> &'static str {
     match profile {
         NfsMountProfile::LowLatency => NFS_MOUNT_OPTIONS,
         NfsMountProfile::Bulk => NFS_BULK_MOUNT_OPTIONS,
+        NfsMountProfile::Toolchain => NFS_TOOLCHAIN_MOUNT_OPTIONS,
     }
 }
 
@@ -62,6 +63,7 @@ fn profile_arg(profile: NfsMountProfile) -> &'static str {
     match profile {
         NfsMountProfile::LowLatency => "low-latency",
         NfsMountProfile::Bulk => "bulk",
+        NfsMountProfile::Toolchain => "toolchain",
     }
 }
 
@@ -69,6 +71,7 @@ fn parse_profile_arg(value: &str) -> Result<NfsMountProfile, String> {
     match value {
         "low-latency" => Ok(NfsMountProfile::LowLatency),
         "bulk" => Ok(NfsMountProfile::Bulk),
+        "toolchain" => Ok(NfsMountProfile::Toolchain),
         _ => Err("invalid NFS mount profile".into()),
     }
 }
@@ -120,11 +123,15 @@ pub(crate) fn version_marker_path(target: &Path) -> PathBuf {
     directory(target).join("version")
 }
 pub(crate) fn helper_version() -> String {
-    helper_version_for_policy(NFS_MOUNT_OPTIONS, NFS_BULK_MOUNT_OPTIONS)
+    helper_version_for_policy(
+        NFS_MOUNT_OPTIONS,
+        NFS_BULK_MOUNT_OPTIONS,
+        NFS_TOOLCHAIN_MOUNT_OPTIONS,
+    )
 }
 
-fn helper_version_for_policy(low_latency: &str, bulk: &str) -> String {
-    let policy = format!("{low_latency}\0{bulk}");
+fn helper_version_for_policy(low_latency: &str, bulk: &str, toolchain: &str) -> String {
+    let policy = format!("{low_latency}\0{bulk}\0{toolchain}");
     let digest = sha256_hex(policy.as_bytes()).expect("SHA256");
     format!("{SERVICE_VERSION}-p{}", &digest[..12])
 }
@@ -463,7 +470,7 @@ fn nfs_mount_needs_io_upgrade(output: &str, target: &Path, profile: NfsMountProf
             .any(|option| option.starts_with("vers=") || option.starts_with("nfsvers="));
     let (min_retrans, min_block_size, min_readahead, max_block_size, max_readahead) = match profile
     {
-        NfsMountProfile::LowLatency => (
+        NfsMountProfile::LowLatency | NfsMountProfile::Toolchain => (
             MIN_EFFECTIVE_NFS_RETRANSMISSIONS,
             MIN_EFFECTIVE_NFS_BLOCK_SIZE,
             MIN_EFFECTIVE_NFS_READAHEAD,
@@ -479,7 +486,9 @@ fn nfs_mount_needs_io_upgrade(output: &str, target: &Path, profile: NfsMountProf
         ),
     };
     match profile {
-        NfsMountProfile::LowLatency if !options.contains(&"soft") || options.contains(&"hard") => {
+        NfsMountProfile::LowLatency | NfsMountProfile::Toolchain
+            if !options.contains(&"soft") || options.contains(&"hard") =>
+        {
             return true;
         }
         NfsMountProfile::Bulk if !options.contains(&"hard") || options.contains(&"soft") => {
@@ -487,7 +496,13 @@ fn nfs_mount_needs_io_upgrade(output: &str, target: &Path, profile: NfsMountProf
         }
         _ => {}
     }
+    let toolchain_attr_cache_undersized = profile == NfsMountProfile::Toolchain
+        && (numeric_option("acregmin")
+            .is_some_and(|actual| actual < MIN_TOOLCHAIN_ATTR_CACHE_SECS)
+            || numeric_option("acdirmin")
+                .is_some_and(|actual| actual < MIN_TOOLCHAIN_ATTR_CACHE_SECS));
     nfsv3 && !options.contains(&"locallocks")
+        || toolchain_attr_cache_undersized
         || numeric_option("timeo").is_some_and(|actual| actual < MIN_EFFECTIVE_NFS_TIMEOUT)
         || numeric_option("retrans").is_some_and(|actual| actual < min_retrans)
         || [
@@ -1438,11 +1453,55 @@ mod tests {
         assert!(options.contains(&"soft"), "{NFS_MOUNT_OPTIONS}");
         assert!(options.contains(&"locallocks"), "{NFS_MOUNT_OPTIONS}");
         assert!(options.contains(&"intr"), "{NFS_MOUNT_OPTIONS}");
+        assert!(options.contains(&"noatime"), "{NFS_MOUNT_OPTIONS}");
         assert!(options.contains(&"timeo=100"), "{NFS_MOUNT_OPTIONS}");
         assert!(options.contains(&"retrans=5"), "{NFS_MOUNT_OPTIONS}");
         assert!(options.contains(&"rsize=65536"), "{NFS_MOUNT_OPTIONS}");
         assert!(options.contains(&"wsize=65536"), "{NFS_MOUNT_OPTIONS}");
         assert!(options.contains(&"readahead=32"), "{NFS_MOUNT_OPTIONS}");
+
+        let bulk = NFS_BULK_MOUNT_OPTIONS.split(',').collect::<Vec<_>>();
+        assert!(bulk.contains(&"noatime"), "{NFS_BULK_MOUNT_OPTIONS}");
+
+        let toolchain = NFS_TOOLCHAIN_MOUNT_OPTIONS.split(',').collect::<Vec<_>>();
+        assert!(
+            toolchain.contains(&"noatime"),
+            "{NFS_TOOLCHAIN_MOUNT_OPTIONS}"
+        );
+        assert!(
+            toolchain.contains(&"acregmin=60"),
+            "{NFS_TOOLCHAIN_MOUNT_OPTIONS}"
+        );
+        assert!(
+            toolchain.contains(&"acdirmin=60"),
+            "{NFS_TOOLCHAIN_MOUNT_OPTIONS}"
+        );
+    }
+
+    #[test]
+    fn toolchain_profile_requires_longer_attribute_cache_windows() {
+        let target = Path::new("/opt/homebrew");
+        let mount_output = |parameters: &str| {
+            format!(
+                "{} from 192.0.2.1:/opt/homebrew\n  -- Current mount parameters:\n     {parameters}\n  Status flags: 0x0\n",
+                target.display()
+            )
+        };
+
+        assert!(nfs_mount_needs_io_upgrade(
+            &mount_output(
+                "vers=3,tcp,soft,locallocks,intr,timeo=100,retrans=5,rsize=65536,wsize=65536,readahead=32,acregmin=5,acregmax=60,acdirmin=5,acdirmax=60"
+            ),
+            target,
+            NfsMountProfile::Toolchain,
+        ));
+        assert!(!nfs_mount_needs_io_upgrade(
+            &mount_output(
+                "vers=3,tcp,soft,locallocks,intr,timeo=100,retrans=5,rsize=65536,wsize=65536,readahead=32,acregmin=60,acregmax=300,acdirmin=60,acdirmax=300"
+            ),
+            target,
+            NfsMountProfile::Toolchain,
+        ));
     }
 
     #[test]
@@ -1718,12 +1777,12 @@ mod tests {
         assert!(version.starts_with(&prefix));
         assert_eq!(version.len(), prefix.len() + 12);
         assert_eq!(
-            helper_version_for_policy("soft", "hard,rsize=262144"),
-            helper_version_for_policy("soft", "hard,rsize=262144")
+            helper_version_for_policy("soft", "hard,rsize=262144", "soft,acregmin=60"),
+            helper_version_for_policy("soft", "hard,rsize=262144", "soft,acregmin=60")
         );
         assert_ne!(
-            helper_version_for_policy("soft", "hard,rsize=262144"),
-            helper_version_for_policy("soft", "hard,rsize=1048576")
+            helper_version_for_policy("soft", "hard,rsize=262144", "soft,acregmin=60"),
+            helper_version_for_policy("soft", "hard,rsize=1048576", "soft,acregmin=60")
         );
     }
 

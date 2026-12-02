@@ -65,6 +65,7 @@ pub fn unavailable(sampled_unix_ms: u64, reason: &str) -> MetricSnapshot {
         cpu_percent: None,
         cpu_max_percent: None,
         logical_cpu_percent: None,
+        chip_label: None,
         memory_total_bytes: None,
         memory_used_bytes: None,
         swap_used_bytes: None,
@@ -230,6 +231,101 @@ mod macos {
         fn vm_deallocate(task: MachPort, address: u64, size: u64) -> KernReturn;
     }
 
+    fn sysctl_string(name: &std::ffi::CStr) -> Option<String> {
+        let mut len: libc::size_t = 0;
+        let rc = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || len == 0 || len > 256 {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        let rc = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        buf.truncate(len);
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        let text = String::from_utf8(buf).ok()?;
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
+    fn sysctl_u32(name: &std::ffi::CStr) -> Option<u32> {
+        let mut value: u32 = 0;
+        let mut len = std::mem::size_of::<u32>();
+        let rc = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                (&mut value as *mut u32).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (rc == 0 && len == std::mem::size_of::<u32>()).then_some(value)
+    }
+
+    fn format_chip_label(
+        brand: &str,
+        perflevel_cores: &[u32],
+        physical_cores: Option<u32>,
+    ) -> String {
+        let non_zero = perflevel_cores
+            .iter()
+            .copied()
+            .filter(|count| *count > 0)
+            .collect::<Vec<_>>();
+        if non_zero.len() >= 2 {
+            let layout = non_zero
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join("+");
+            format!("{brand} ({layout})")
+        } else if let Some(physical) = physical_cores.filter(|count| *count > 0) {
+            format!("{brand} ({physical})")
+        } else {
+            brand.to_owned()
+        }
+    }
+
+    fn cached_chip_label() -> Option<String> {
+        static CHIP_LABEL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        CHIP_LABEL
+            .get_or_init(|| {
+                let brand = sysctl_string(c"machdep.cpu.brand_string")?;
+                let level_count = sysctl_u32(c"hw.nperflevels").unwrap_or(2).min(16);
+                let mut perflevel_cores = Vec::with_capacity(level_count as usize);
+                for level in 0..level_count {
+                    let key =
+                        std::ffi::CString::new(format!("hw.perflevel{level}.physicalcpu")).ok()?;
+                    if let Some(count) = sysctl_u32(&key).filter(|count| *count > 0) {
+                        perflevel_cores.push(count);
+                    }
+                }
+                let physical_cores = sysctl_u32(c"hw.physicalcpu");
+                Some(format_chip_label(&brand, &perflevel_cores, physical_cores))
+            })
+            .clone()
+    }
+
     #[derive(Clone)]
     struct CpuCounters {
         busy: u64,
@@ -341,6 +437,7 @@ mod macos {
             cpu_percent,
             cpu_max_percent,
             logical_cpu_percent,
+            chip_label: cached_chip_label(),
             memory_total_bytes,
             memory_used_bytes,
             swap_used_bytes,
@@ -397,6 +494,7 @@ mod macos {
             cpu_percent: None,
             cpu_max_percent,
             logical_cpu_percent: None,
+            chip_label: cached_chip_label(),
             memory_total_bytes,
             memory_used_bytes,
             swap_used_bytes,

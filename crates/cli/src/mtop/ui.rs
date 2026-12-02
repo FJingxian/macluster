@@ -1451,9 +1451,19 @@ fn render_resource_panel(
     metrics: &MetricView,
     no_color: bool,
 ) {
+    let resource_title = match metrics {
+        MetricView::Available { snapshot, .. } => snapshot
+            .chip_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .map(|label| format!(" {label} "))
+            .unwrap_or_else(|| " RESOURCES ".to_owned()),
+        MetricView::Loading | MetricView::Unavailable { .. } => " RESOURCES ".to_owned(),
+    };
     let block = Block::bordered()
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .title(" RESOURCES ");
+        .title(resource_title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 

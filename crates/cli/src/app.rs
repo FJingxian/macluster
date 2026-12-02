@@ -1287,14 +1287,13 @@ fn remote_job(remote: &mut crate::client_context::RemoteContext, args: &[String]
         jobs
     };
     if json {
-        println!(
-            "{}",
-            serde_json::to_string(&jobs).map_err(|error| (1, error.to_string()))?
-        );
+        let mut encoded = serde_json::to_string(&jobs).map_err(|error| (1, error.to_string()))?;
+        encoded.push('\n');
+        write_stdout_ignore_broken_pipe(encoded.as_bytes())?;
     } else if jobs.len() == 1 {
-        print!("{}", format_job_details(&jobs[0]));
+        write_stdout_ignore_broken_pipe(format_job_details(&jobs[0]).as_bytes())?;
     } else {
-        print!("{}", format_jobs_table(&jobs, all));
+        write_stdout_ignore_broken_pipe(format_jobs_table(&jobs, all).as_bytes())?;
     }
     Ok(())
 }
@@ -2109,7 +2108,7 @@ fn schedule_deferred_agent_update(config_path: &Path, state_dir: &Path) -> AppRe
     if env::var_os(DISABLE_DEFERRED_UPDATE_SPAWN_ENV).is_some() {
         return Ok(());
     }
-    let executable = env::current_exe().map_err(|error| (1, error.to_string()))?;
+    let executable = canonical_macluster_executable()?;
     let log_path = state_dir.join("agent-update-waiter.log");
     let log = OpenOptions::new()
         .create(true)
@@ -2476,6 +2475,23 @@ fn alias_to_command(name: &str) -> Option<&'static str> {
         "fans" | "mfans" => "fans",
         _ => return None,
     })
+}
+
+pub(crate) fn canonical_macluster_executable() -> AppResult<PathBuf> {
+    let executable = env::current_exe().map_err(|error| (1, error.to_string()))?;
+    let resolved = fs::canonicalize(&executable).unwrap_or(executable);
+    if resolved
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| alias_to_command(name).is_some())
+        && let Some(parent) = resolved.parent()
+    {
+        let macluster = parent.join("macluster");
+        if macluster.is_file() {
+            return Ok(macluster);
+        }
+    }
+    Ok(resolved)
 }
 
 fn take_global_options(
@@ -6054,20 +6070,35 @@ fn stream_job_log(
                         && (rest.starts_with("stderr] ") || rest.starts_with("stderr:continued] "))
                 });
             if is_stderr {
-                stdout
-                    .write_all(line.as_bytes())
-                    .map_err(|error| (1, error.to_string()))?;
+                match stdout.write_all(line.as_bytes()) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+                    Err(error) => return Err((1, error.to_string())),
+                }
             }
         }
     } else {
         let mut input = file;
-        io::copy(&mut input, &mut io::stdout().lock()).map_err(|error| (1, error.to_string()))?;
+        match io::copy(&mut input, &mut io::stdout().lock()) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+            Err(error) => return Err((1, error.to_string())),
+        }
     }
     Ok(())
 }
 
+fn write_stdout_ignore_broken_pipe(bytes: &[u8]) -> AppResult<()> {
+    let mut stdout = io::stdout().lock();
+    match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err((1, error.to_string())),
+    }
+}
+
 fn print_jobs_table(jobs: &[JobRecord], include_end_time: bool) {
-    print!("{}", format_jobs_table(jobs, include_end_time));
+    let _ = write_stdout_ignore_broken_pipe(format_jobs_table(jobs, include_end_time).as_bytes());
 }
 
 fn format_local_job_time(unix_ms: u64) -> String {
@@ -8223,6 +8254,7 @@ fn aggregate_metrics(nodes: &[NodeMetricRow]) -> MetricSnapshot {
         cpu_percent: sum(|metric| metric.cpu_percent),
         cpu_max_percent: sum(|metric| metric.cpu_max_percent),
         logical_cpu_percent: None,
+        chip_label: None,
         memory_total_bytes: sum_u64(|metric| metric.memory_total_bytes),
         memory_used_bytes: sum_u64(|metric| metric.memory_used_bytes),
         swap_used_bytes: sum_u64(|metric| metric.swap_used_bytes),

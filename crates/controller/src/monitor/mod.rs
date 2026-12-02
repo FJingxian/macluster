@@ -720,6 +720,12 @@ fn bound_metric_snapshot(mut snapshot: MetricSnapshot) -> MetricSnapshot {
             )
         })
         .collect();
+    if let Some(chip_label) = snapshot.chip_label.take() {
+        let trimmed = bound_text(chip_label, 96);
+        if !trimmed.trim().is_empty() {
+            snapshot.chip_label = Some(trimmed);
+        }
+    }
     if let Some(fans) = snapshot.fan_readings.as_mut() {
         fans.retain(|fan| fan.rpm <= 100_000);
         fans.truncate(16);

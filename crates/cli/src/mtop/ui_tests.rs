@@ -210,6 +210,19 @@ fn expanded_resource_panel_fits_a_100_column_terminal() {
     assert!(screen.contains("RESOURCES"), "details: {screen:?}");
     assert!(screen.contains("TOP"), "details: {screen:?}");
     assert!(screen.contains("C1"), "details: {screen:?}");
+
+    if let MetricView::Available { snapshot, .. } = &mut state.nodes[0].metrics {
+        snapshot.chip_label = Some("Apple M1 Pro (6+2)".into());
+    }
+    let chip_screen = rendered_lines(100, 24, &state).join("\n");
+    assert!(
+        chip_screen.contains("Apple M1 Pro (6+2)"),
+        "details: {chip_screen:?}"
+    );
+    assert!(
+        !chip_screen.contains("RESOURCES"),
+        "chip title should replace RESOURCES: {chip_screen:?}"
+    );
 }
 
 #[test]

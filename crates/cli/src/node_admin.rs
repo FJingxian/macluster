@@ -8423,11 +8423,11 @@ fn client_nfs_cleanup_plan(
             share_uuid: share.share_uuid.clone(),
             label: format!("NFS share {share_id}"),
             allow_existing_contents: share.allow_existing_contents,
-            profile: if server.transport == Transport::Storage {
-                NfsMountProfile::Bulk
-            } else {
-                NfsMountProfile::LowLatency
-            },
+            profile: NfsMountProfile::for_share(
+                server.transport == Transport::Storage,
+                &share.mount_root.to_string_lossy(),
+                &share.source_root.to_string_lossy(),
+            ),
         });
         if server.transport != Transport::Storage && share.source_root != share.mount_root {
             aliases.push((share.source_root.clone(), share.mount_root.clone()));
@@ -11843,9 +11843,15 @@ fn verify_nfs_export_sources(
             // A stale NFS path can block metadata calls in the kernel. Keep
             // that check out of the control-proxy process so its caller can
             // still receive a bounded rejection instead of timing out first.
-            let mut command =
-                Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
-            command.args(["internal", "local-share-source-check", "--path", root]);
+            let executable =
+                crate::app::canonical_macluster_executable().map_err(|(_, error)| error)?;
+            let mut command = Command::new(executable);
+            command.arg0("macluster").args([
+                "internal",
+                "local-share-source-check",
+                "--path",
+                root,
+            ]);
             let output = run_child(command, None, NFS_SOURCE_PREFLIGHT_LIMIT)
                 .map_err(|(_, error)| format!("cannot inspect export source {root}: {error}"))?;
             if !output.status.success() {
@@ -13580,7 +13586,7 @@ fn verify_cross_node_write(
 }
 
 fn verify_login_share(config_path: &Path) -> AppResult<()> {
-    let executable = std::env::current_exe().map_err(io_error)?;
+    let executable = crate::app::canonical_macluster_executable()?;
     let mut command = Command::new(executable);
     command.arg0("macluster").args([
         "--config",
@@ -13600,7 +13606,7 @@ fn verify_login_share(config_path: &Path) -> AppResult<()> {
 }
 
 fn verify_local_file_child(path: &Path, digest: &str) -> AppResult<bool> {
-    let executable = std::env::current_exe().map_err(io_error)?;
+    let executable = crate::app::canonical_macluster_executable()?;
     let mut command = Command::new(executable);
     command.arg0("macluster").args([
         "internal",
@@ -14038,11 +14044,11 @@ fn remove_pending_share(config_path: &Path, state_dir: &Path, share_id: &str) ->
                 share_uuid: share_uuid.to_owned(),
                 label: format!("pending NFS share {share_id}"),
                 allow_existing_contents: false,
-                profile: if external_nfs_server {
-                    NfsMountProfile::Bulk
-                } else {
-                    NfsMountProfile::LowLatency
-                },
+                profile: NfsMountProfile::for_share(
+                    external_nfs_server,
+                    &mount_root.to_string_lossy(),
+                    &mount_root.to_string_lossy(),
+                ),
             });
             clients.push((node_id.clone(), node.clone(), request));
         }
@@ -18629,7 +18635,10 @@ fn probe_node_health_for_list(
     transport.timeout = NODE_LIST_RPC_TIMEOUT;
     let mut probe_node = node.clone();
     if node.transport == Transport::Local {
-        probe_node.remote_binary = std::env::current_exe().ok()?.to_string_lossy().into_owned();
+        probe_node.remote_binary = crate::app::canonical_macluster_executable()
+            .ok()?
+            .to_string_lossy()
+            .into_owned();
     }
     match transport.call(&node_id, &probe_node, Operation::Health) {
         Ok(ResponseBody::Health(health)) => Some(health),

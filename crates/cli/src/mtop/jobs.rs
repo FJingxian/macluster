@@ -19,6 +19,9 @@ pub struct JobPoller {
     stop: Sender<()>,
 }
 
+const ACTIVE_JOB_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const IDLE_JOB_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
 impl JobPoller {
     pub fn spawn(state_dir: PathBuf) -> Self {
         let (updates_tx, updates) = mpsc::channel();
@@ -26,16 +29,23 @@ impl JobPoller {
         thread::spawn(move || {
             let mut store = None;
             let mut next_open = Instant::now();
+            let mut last_snapshot: Option<Result<Vec<JobRecord>, String>> = None;
             loop {
+                let mut has_active_jobs = false;
                 if store.is_none() && Instant::now() >= next_open {
                     match ReadOnlyJobStore::open(&state_dir) {
                         Ok(opened) => store = Some(opened),
                         Err(error) => {
-                            let _ = updates_tx.send(JobUpdate {
-                                jobs: Vec::new(),
-                                error: Some(error.to_string()),
-                                sampled_at: Instant::now(),
-                            });
+                            let message = error.to_string();
+                            let current = Err(message.clone());
+                            if last_snapshot.as_ref() != Some(&current) {
+                                let _ = updates_tx.send(JobUpdate {
+                                    jobs: Vec::new(),
+                                    error: Some(message),
+                                    sampled_at: Instant::now(),
+                                });
+                                last_snapshot = Some(current);
+                            }
                             next_open = Instant::now() + Duration::from_secs(2);
                         }
                     }
@@ -44,18 +54,32 @@ impl JobPoller {
                 if let Some(opened) = &store {
                     match opened.list_monitor_jobs() {
                         Ok(jobs) => {
-                            let _ = updates_tx.send(JobUpdate {
-                                jobs,
-                                error: None,
-                                sampled_at: Instant::now(),
-                            });
+                            has_active_jobs = !jobs.is_empty();
+                            let current = Ok(jobs);
+                            if last_snapshot.as_ref() != Some(&current) {
+                                let jobs = match &current {
+                                    Ok(jobs) => jobs.clone(),
+                                    Err(_) => Vec::new(),
+                                };
+                                let _ = updates_tx.send(JobUpdate {
+                                    jobs,
+                                    error: None,
+                                    sampled_at: Instant::now(),
+                                });
+                                last_snapshot = Some(current);
+                            }
                         }
                         Err(error) => {
-                            let _ = updates_tx.send(JobUpdate {
-                                jobs: Vec::new(),
-                                error: Some(error.to_string()),
-                                sampled_at: Instant::now(),
-                            });
+                            let message = error.to_string();
+                            let current = Err(message.clone());
+                            if last_snapshot.as_ref() != Some(&current) {
+                                let _ = updates_tx.send(JobUpdate {
+                                    jobs: Vec::new(),
+                                    error: Some(message),
+                                    sampled_at: Instant::now(),
+                                });
+                                last_snapshot = Some(current);
+                            }
                             reopen = true;
                         }
                     }
@@ -64,7 +88,12 @@ impl JobPoller {
                     store = None;
                     next_open = Instant::now() + Duration::from_secs(2);
                 }
-                if stop_rx.recv_timeout(Duration::from_millis(500)).is_ok() {
+                let poll_interval = if has_active_jobs {
+                    ACTIVE_JOB_POLL_INTERVAL
+                } else {
+                    IDLE_JOB_POLL_INTERVAL
+                };
+                if stop_rx.recv_timeout(poll_interval).is_ok() {
                     return;
                 }
             }

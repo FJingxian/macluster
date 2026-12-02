@@ -43,8 +43,8 @@ use self::{
 };
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
-const EVENT_POLL: Duration = Duration::from_millis(100);
-const REDRAW_INTERVAL: Duration = Duration::from_millis(200);
+const EVENT_POLL: Duration = Duration::from_millis(250);
+const REDRAW_INTERVAL: Duration = Duration::from_millis(250);
 const ONE_SHOT_DEADLINE: Duration = Duration::from_secs(10);
 const PROCESS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 

@@ -46,10 +46,15 @@ const MIN_EFFECTIVE_NFS_RETRANSMISSIONS: u32 = 5;
 // client-local avoids making ordinary reads and writes depend on an unreliable
 // NAS NLM/lockd service. Cross-client writes to one mutable file still require
 // scheduler-level coordination.
-pub(crate) const NFS_MOUNT_OPTIONS: &str = "tcp,soft,locallocks,resvport,intr,noatime,timeo=100,retrans=5,rsize=65536,wsize=65536,readahead=32";
-pub(crate) const NFS_BULK_MOUNT_OPTIONS: &str = "tcp,hard,locallocks,resvport,intr,noatime,timeo=100,retrans=10,rsize=262144,wsize=262144,readahead=32";
-pub(crate) const NFS_TOOLCHAIN_MOUNT_OPTIONS: &str = "tcp,soft,locallocks,resvport,intr,noatime,timeo=100,retrans=5,rsize=65536,wsize=65536,readahead=32,acregmin=60,acregmax=300,acdirmin=60,acdirmax=300";
-const MIN_TOOLCHAIN_ATTR_CACHE_SECS: u32 = 60;
+pub(crate) const NFS_MOUNT_OPTIONS: &str =
+    "tcp,soft,locallocks,resvport,intr,timeo=100,retrans=5,rsize=65536,wsize=65536,readahead=32";
+pub(crate) const NFS_BULK_MOUNT_OPTIONS: &str =
+    "tcp,hard,locallocks,resvport,intr,timeo=100,retrans=10,rsize=262144,wsize=262144,readahead=32";
+// Keep Toolchain on the proven LowLatency mount options: extended attr-cache
+// windows (`acregmin=60`) and `noatime` caused macOS dyld/vnode_pager SIGBUS
+// (`KERN_MEMORY_ERROR`) when demand-paging large shared libraries like libLLVM.
+pub(crate) const NFS_TOOLCHAIN_MOUNT_OPTIONS: &str = NFS_MOUNT_OPTIONS;
+const MAX_DEFAULT_ATTR_CACHE_MIN_SECS: u32 = 5;
 
 pub(crate) fn nfs_mount_options(profile: NfsMountProfile) -> &'static str {
     match profile {
@@ -496,13 +501,13 @@ fn nfs_mount_needs_io_upgrade(output: &str, target: &Path, profile: NfsMountProf
         }
         _ => {}
     }
-    let toolchain_attr_cache_undersized = profile == NfsMountProfile::Toolchain
+    let toolchain_attr_cache_oversized = profile == NfsMountProfile::Toolchain
         && (numeric_option("acregmin")
-            .is_some_and(|actual| actual < MIN_TOOLCHAIN_ATTR_CACHE_SECS)
+            .is_some_and(|actual| actual > MAX_DEFAULT_ATTR_CACHE_MIN_SECS)
             || numeric_option("acdirmin")
-                .is_some_and(|actual| actual < MIN_TOOLCHAIN_ATTR_CACHE_SECS));
+                .is_some_and(|actual| actual > MAX_DEFAULT_ATTR_CACHE_MIN_SECS));
     nfsv3 && !options.contains(&"locallocks")
-        || toolchain_attr_cache_undersized
+        || toolchain_attr_cache_oversized
         || numeric_option("timeo").is_some_and(|actual| actual < MIN_EFFECTIVE_NFS_TIMEOUT)
         || numeric_option("retrans").is_some_and(|actual| actual < min_retrans)
         || [
@@ -1453,33 +1458,18 @@ mod tests {
         assert!(options.contains(&"soft"), "{NFS_MOUNT_OPTIONS}");
         assert!(options.contains(&"locallocks"), "{NFS_MOUNT_OPTIONS}");
         assert!(options.contains(&"intr"), "{NFS_MOUNT_OPTIONS}");
-        assert!(options.contains(&"noatime"), "{NFS_MOUNT_OPTIONS}");
+        assert!(!options.contains(&"noatime"), "{NFS_MOUNT_OPTIONS}");
         assert!(options.contains(&"timeo=100"), "{NFS_MOUNT_OPTIONS}");
         assert!(options.contains(&"retrans=5"), "{NFS_MOUNT_OPTIONS}");
         assert!(options.contains(&"rsize=65536"), "{NFS_MOUNT_OPTIONS}");
         assert!(options.contains(&"wsize=65536"), "{NFS_MOUNT_OPTIONS}");
         assert!(options.contains(&"readahead=32"), "{NFS_MOUNT_OPTIONS}");
 
-        let bulk = NFS_BULK_MOUNT_OPTIONS.split(',').collect::<Vec<_>>();
-        assert!(bulk.contains(&"noatime"), "{NFS_BULK_MOUNT_OPTIONS}");
-
-        let toolchain = NFS_TOOLCHAIN_MOUNT_OPTIONS.split(',').collect::<Vec<_>>();
-        assert!(
-            toolchain.contains(&"noatime"),
-            "{NFS_TOOLCHAIN_MOUNT_OPTIONS}"
-        );
-        assert!(
-            toolchain.contains(&"acregmin=60"),
-            "{NFS_TOOLCHAIN_MOUNT_OPTIONS}"
-        );
-        assert!(
-            toolchain.contains(&"acdirmin=60"),
-            "{NFS_TOOLCHAIN_MOUNT_OPTIONS}"
-        );
+        assert_eq!(NFS_TOOLCHAIN_MOUNT_OPTIONS, NFS_MOUNT_OPTIONS);
     }
 
     #[test]
-    fn toolchain_profile_requires_longer_attribute_cache_windows() {
+    fn toolchain_profile_reverts_extended_attr_cache_and_hard_mounts() {
         let target = Path::new("/opt/homebrew");
         let mount_output = |parameters: &str| {
             format!(
@@ -1490,14 +1480,21 @@ mod tests {
 
         assert!(nfs_mount_needs_io_upgrade(
             &mount_output(
-                "vers=3,tcp,soft,locallocks,intr,timeo=100,retrans=5,rsize=65536,wsize=65536,readahead=32,acregmin=5,acregmax=60,acdirmin=5,acdirmax=60"
+                "vers=3,tcp,soft,locallocks,intr,timeo=100,retrans=5,rsize=65536,wsize=65536,readahead=32,acregmin=60,acregmax=300,acdirmin=60,acdirmax=300"
+            ),
+            target,
+            NfsMountProfile::Toolchain,
+        ));
+        assert!(nfs_mount_needs_io_upgrade(
+            &mount_output(
+                "vers=3,tcp,hard,locallocks,intr,timeo=100,retrans=10,rsize=65536,wsize=65536,readahead=32,acregmin=5,acregmax=60,acdirmin=5,acdirmax=60"
             ),
             target,
             NfsMountProfile::Toolchain,
         ));
         assert!(!nfs_mount_needs_io_upgrade(
             &mount_output(
-                "vers=3,tcp,soft,locallocks,intr,timeo=100,retrans=5,rsize=65536,wsize=65536,readahead=32,acregmin=60,acregmax=300,acdirmin=60,acdirmax=300"
+                "vers=3,tcp,soft,locallocks,intr,timeo=100,retrans=5,rsize=65536,wsize=65536,readahead=32,acregmin=5,acregmax=60,acdirmin=5,acdirmax=60"
             ),
             target,
             NfsMountProfile::Toolchain,

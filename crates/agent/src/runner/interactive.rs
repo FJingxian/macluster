@@ -1794,14 +1794,12 @@ mod tests {
         let second = super::super::cargo_target_directory(record).unwrap();
 
         assert_eq!(first, second);
-        assert!(
-            first.starts_with(
-                std::env::temp_dir()
-                    .canonicalize()
-                    .unwrap()
-                    .join("macluster/cargo-target")
-            )
-        );
+        let cache_base = super::super::managed_cache_base_dir().unwrap();
+        assert!(first.starts_with(cache_base.join("macluster/cargo-target")));
+        if std::env::var_os("HOME").is_some_and(|value| !value.is_empty()) {
+            assert!(cache_base.ends_with("Library/Caches"), "{cache_base:?}");
+            assert!(!first.starts_with(std::env::temp_dir().canonicalize().unwrap()));
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1871,7 +1869,7 @@ mod tests {
             super::super::compiler_cache_directory(record, "SCCACHE_DIR", "sccache").unwrap();
         assert_eq!(ccache, same_ccache);
         assert_ne!(ccache, sccache);
-        assert!(ccache.starts_with(std::env::temp_dir().canonicalize().unwrap()));
+        assert!(ccache.starts_with(super::super::managed_cache_base_dir().unwrap()));
 
         record
             .spec
@@ -1970,8 +1968,7 @@ mod tests {
         assert!(super::super::cargo_home_is_managed(record));
         assert!(
             cargo_home.starts_with(
-                std::env::temp_dir()
-                    .canonicalize()
+                super::super::managed_cache_base_dir()
                     .unwrap()
                     .join("macluster/cargo-home")
             )

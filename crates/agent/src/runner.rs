@@ -649,12 +649,21 @@ fn managed_cache_directory(
     let digest = sha256_hex(key.as_bytes()).map_err(|error| {
         AgentError::State(format!("could not hash {cache_kind} cache key: {error}"))
     })?;
-    let temp_root = std::env::temp_dir().canonicalize()?;
-    Ok(temp_root
+    let cache_base = managed_cache_base_dir()?;
+    Ok(cache_base
         .join("macluster")
         .join(cache_kind)
         .join(namespace)
         .join(digest))
+}
+
+pub(crate) fn managed_cache_base_dir() -> io::Result<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        let caches = PathBuf::from(home).join("Library/Caches");
+        fs::create_dir_all(&caches)?;
+        return caches.canonicalize();
+    }
+    std::env::temp_dir().canonicalize()
 }
 
 fn append_toolchain_cache_key(key: &mut String, name: &str, value: &str) {
@@ -724,11 +733,11 @@ fn is_toolchain_cache_variable(key: &str) -> bool {
 fn ensure_private_cache(path: &Path, cache_kind: &str) -> Result<(), AgentError> {
     use std::os::unix::fs::DirBuilderExt;
 
-    let temp_root = std::env::temp_dir().canonicalize()?;
-    let managed_root = temp_root.join("macluster").join(cache_kind);
-    let relative = path.strip_prefix(&temp_root).map_err(|_| {
+    let cache_base = managed_cache_base_dir()?;
+    let managed_root = cache_base.join("macluster").join(cache_kind);
+    let relative = path.strip_prefix(&cache_base).map_err(|_| {
         AgentError::State(format!(
-            "automatic {cache_kind} cache path {} is outside the node temporary directory",
+            "automatic {cache_kind} cache path {} is outside the node managed cache directory",
             path.display()
         ))
     })?;
@@ -740,7 +749,7 @@ fn ensure_private_cache(path: &Path, cache_kind: &str) -> Result<(), AgentError>
         )));
     }
 
-    let mut current = temp_root.clone();
+    let mut current = cache_base.clone();
     for component in relative.components() {
         let std::path::Component::Normal(component) = component else {
             return Err(AgentError::State(
@@ -1236,8 +1245,8 @@ fn prune_managed_caches(protected_paths: &[PathBuf], namespace: &str) -> io::Res
     }
     let namespace_hash =
         sha256_hex(namespace.as_bytes()).map_err(|error| io::Error::other(error.to_string()))?;
-    let temp_root = std::env::temp_dir().canonicalize()?;
-    let root = temp_root.join("macluster");
+    let cache_base = managed_cache_base_dir()?;
+    let root = cache_base.join("macluster");
     ensure_real_cache_directory(&root)?;
     let root_metadata = fs::symlink_metadata(&root)?;
     if root_metadata.uid() != unsafe { libc::geteuid() }

@@ -25,6 +25,35 @@ use super::{AppResult, InitOptions, atomic_create_config, prompt_value};
 use crate::node_admin;
 
 const RESET_JOURNAL_VERSION: u32 = 1;
+// Remote agent state archival copies and fsyncs the full historical jobs tree,
+// which can legitimately take longer than the 15-second SSH probe timeout.
+const REMOTE_AGENT_ARCHIVE_TIMEOUT: Duration = Duration::from_secs(120);
+const REMOTE_STOP_LOG_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn format_reset_ssh_error(node_id: &str, action: &str, error: &str) -> String {
+    format!("reset failed while {action} on {node_id}: {error}")
+}
+
+fn reset_ssh_output(
+    node_id: &str,
+    node: &NodeConfig,
+    action: &str,
+    script: &str,
+) -> AppResult<std::process::Output> {
+    node_admin::ssh_output(node, script, None)
+        .map_err(|(code, error)| (code, format_reset_ssh_error(node_id, action, &error)))
+}
+
+fn reset_ssh_output_with_timeout(
+    node_id: &str,
+    node: &NodeConfig,
+    action: &str,
+    script: &str,
+    timeout: Duration,
+) -> AppResult<std::process::Output> {
+    node_admin::ssh_output_with_timeout(node, script, None, timeout)
+        .map_err(|(code, error)| (code, format_reset_ssh_error(node_id, action, &error)))
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -917,7 +946,7 @@ impl ResetPlan {
                 // scripts with absolute shebangs from the login environment
                 // keep working when the NFS mount lives at a separate path.
                 for (node_id, node) in &config.nodes {
-                    if node_id == share.server.as_str() {
+                    if node_id == share.server.as_str() || node.transport == Transport::Storage {
                         continue;
                     }
                     plan.aliases.push(AliasSpec {
@@ -1259,7 +1288,7 @@ impl ResetPlan {
                             committed: false,
                         });
                         for (node_id, node) in &config.nodes {
-                            if node_id == &server_id {
+                            if node_id == &server_id || node.transport == Transport::Storage {
                                 continue;
                             }
                             self.aliases.push(AliasSpec {
@@ -1403,6 +1432,9 @@ impl ResetPlan {
         node_id: &str,
         node: &NodeConfig,
     ) {
+        if server.transport == Transport::Storage {
+            return;
+        }
         self.exports
             .entry(server_id.to_owned())
             .or_insert_with(|| ExportGroup {
@@ -1480,7 +1512,12 @@ impl ResetPlan {
     fn preflight_remote_agent_states(&self) -> AppResult<()> {
         for state in &self.remote_agent_states {
             let script = remote_agent_state_preflight_script(&state.path, &state.archive);
-            let output = node_admin::ssh_output(&state.node, &script, None)?;
+            let output = reset_ssh_output(
+                &state.node_id,
+                &state.node,
+                "preflighting remote agent state",
+                &script,
+            )?;
             if !output.status.success() {
                 return Err((
                     1,
@@ -1497,8 +1534,8 @@ impl ResetPlan {
 
     fn preflight_remote_configs(&self, config: &ClusterConfig) -> AppResult<()> {
         for remote in &self.remote_configs {
-            let source = read_remote_regular_file(&remote.node, &remote.path)?;
-            let backup = read_remote_regular_file(&remote.node, &remote.backup)?;
+            let source = read_remote_regular_file(&remote.node_id, &remote.node, &remote.path)?;
+            let backup = read_remote_regular_file(&remote.node_id, &remote.node, &remote.backup)?;
             if let Some(bytes) = backup {
                 let archived = ClusterConfig::parse(&String::from_utf8_lossy(&bytes)).map_err(|error| {
                     (1, format!("reset archive {} on {} is not a recognized cluster config: {error}", remote.backup, remote.node_id))
@@ -1593,7 +1630,12 @@ impl ResetPlan {
         let mut outputs = BTreeMap::<String, String>::new();
         for mount in &self.mounts {
             if !outputs.contains_key(&mount.node_id) {
-                let output = node_admin::ssh_output(&mount.node, "/sbin/mount", None)?;
+                let output = reset_ssh_output(
+                    &mount.node_id,
+                    &mount.node,
+                    "inspecting mounts",
+                    "/sbin/mount",
+                )?;
                 if !output.status.success() {
                     return Err((
                         1,
@@ -2202,7 +2244,12 @@ fn cleanup_resources(journal: &mut ResetJournal, plan: &ResetPlan, path: &Path) 
         }
         let mut protocol_mounts = Vec::new();
         if !batch.mounts.is_empty() {
-            let output = node_admin::ssh_output(node, "/sbin/mount", None)?;
+            let output = reset_ssh_output(
+                node_id,
+                node,
+                "rechecking mounts before unmount",
+                "/sbin/mount",
+            )?;
             if !output.status.success() {
                 return Err((
                     1,
@@ -2468,8 +2515,8 @@ fn archive_remote_configs(
             continue;
         }
         plan.verify_node(&remote.node_id, &remote.node)?;
-        let source = read_remote_regular_file(&remote.node, &remote.path)?;
-        let backup = read_remote_regular_file(&remote.node, &remote.backup)?;
+        let source = read_remote_regular_file(&remote.node_id, &remote.node, &remote.path)?;
+        let backup = read_remote_regular_file(&remote.node_id, &remote.node, &remote.backup)?;
         if let Some(backup_bytes) = backup.as_deref() {
             let archived =
                 ClusterConfig::parse(&String::from_utf8_lossy(backup_bytes)).map_err(|error| {
@@ -2548,13 +2595,25 @@ fn archive_remote_agent_states(
             &old.share_uuid,
             journal.discard_terminal_sync,
         );
-        let mut output = node_admin::ssh_output(&state.node, &command, None)?;
+        let mut output = reset_ssh_output_with_timeout(
+            &state.node_id,
+            &state.node,
+            "archiving remote agent state",
+            &command,
+            REMOTE_AGENT_ARCHIVE_TIMEOUT,
+        )?;
         if archive_command_is_owned_busy(&output) {
             // Busy is returned only after complete namespace provenance was
             // established. The current Agent rechecks that proof under its
             // state lock before it writes a publisher shutdown barrier.
             if let Some(stop) = remote_publisher_stop_command(state, &old.share_uuid, &journal.id) {
-                let stopped = node_admin::ssh_output(&state.node, &stop, None)?;
+                let stopped = reset_ssh_output_with_timeout(
+                    &state.node_id,
+                    &state.node,
+                    "stopping remote log publication",
+                    &stop,
+                    REMOTE_STOP_LOG_SYNC_TIMEOUT,
+                )?;
                 if !stopped.status.success() {
                     return Err((
                         1,
@@ -2565,7 +2624,13 @@ fn archive_remote_agent_states(
                         ),
                     ));
                 }
-                output = node_admin::ssh_output(&state.node, &command, None)?;
+                output = reset_ssh_output_with_timeout(
+                    &state.node_id,
+                    &state.node,
+                    "retrying remote agent state archival",
+                    &command,
+                    REMOTE_AGENT_ARCHIVE_TIMEOUT,
+                )?;
             }
         }
         if archive_command_is_unsupported(&output) {
@@ -2721,7 +2786,12 @@ fn remote_change_exact_config(
         "/bin/rm" => script.push_str(&format!("/bin/rm {source}")),
         _ => return Err((1, "unsupported remote config cleanup operation".into())),
     }
-    let output = node_admin::ssh_output(&remote.node, &script, None)?;
+    let output = reset_ssh_output(
+        &remote.node_id,
+        &remote.node,
+        "archiving remote cluster config",
+        &script,
+    )?;
     if !output.status.success() {
         return Err((
             1,
@@ -2735,10 +2805,18 @@ fn remote_change_exact_config(
     Ok(())
 }
 
-fn read_remote_regular_file(node: &NodeConfig, path: &str) -> AppResult<Option<Vec<u8>>> {
+fn read_remote_regular_file(
+    node_id: &str,
+    node: &NodeConfig,
+    path: &str,
+) -> AppResult<Option<Vec<u8>>> {
     let quoted = node_admin::shell_quote(path);
-    let present =
-        node_admin::ssh_output(node, &format!("test -e {quoted} || test -L {quoted}"), None)?;
+    let present = reset_ssh_output(
+        node_id,
+        node,
+        &format!("inspecting remote config {path}"),
+        &format!("test -e {quoted} || test -L {quoted}"),
+    )?;
     if !present.status.success() {
         if present.status.code() == Some(1) {
             return Ok(None);
@@ -2751,7 +2829,12 @@ fn read_remote_regular_file(node: &NodeConfig, path: &str) -> AppResult<Option<V
             ),
         ));
     }
-    let symlink = node_admin::ssh_output(node, &format!("test -L {quoted}"), None)?;
+    let symlink = reset_ssh_output(
+        node_id,
+        node,
+        &format!("verifying remote config {path} is not a symlink"),
+        &format!("test -L {quoted}"),
+    )?;
     if symlink.status.success() {
         return Err((
             1,
@@ -2764,14 +2847,24 @@ fn read_remote_regular_file(node: &NodeConfig, path: &str) -> AppResult<Option<V
             format!("cannot verify remote config path {path} is not a symlink"),
         ));
     }
-    let regular = node_admin::ssh_output(node, &format!("test -f {quoted}"), None)?;
+    let regular = reset_ssh_output(
+        node_id,
+        node,
+        &format!("verifying remote config {path} is a regular file"),
+        &format!("test -f {quoted}"),
+    )?;
     if !regular.status.success() {
         return Err((
             1,
             format!("remote config path {path} exists but is not a regular file"),
         ));
     }
-    let contents = node_admin::ssh_output(node, &format!("/bin/cat {quoted}"), None)?;
+    let contents = reset_ssh_output(
+        node_id,
+        node,
+        &format!("reading remote config {path}"),
+        &format!("/bin/cat {quoted}"),
+    )?;
     if !contents.status.success() {
         return Err((
             1,
@@ -2803,11 +2896,19 @@ fn permission_error(error: &str) -> bool {
     error.contains("Permission denied") || error.contains("Operation not permitted")
 }
 
-fn remote_path_type(node: &NodeConfig, path: &Path) -> Result<Option<String>, String> {
+fn remote_path_type(
+    node_id: &str,
+    node: &NodeConfig,
+    path: &Path,
+) -> Result<Option<String>, String> {
     let quoted = node_admin::shell_quote(&path.to_string_lossy());
-    let output =
-        node_admin::ssh_output(node, &format!("/usr/bin/stat -f '%HT' {quoted} 2>&1"), None)
-            .map_err(|(_, error)| error)?;
+    let output = reset_ssh_output(
+        node_id,
+        node,
+        &format!("inspecting path {}", path.display()),
+        &format!("/usr/bin/stat -f '%HT' {quoted} 2>&1"),
+    )
+    .map_err(|(_, error)| error)?;
     if output.status.success() {
         return Ok(Some(
             String::from_utf8_lossy(&output.stdout).trim().to_owned(),
@@ -2823,13 +2924,17 @@ fn remote_path_type(node: &NodeConfig, path: &Path) -> Result<Option<String>, St
 
 fn inspect_marker(marker: &MarkerSpec) -> Result<(), String> {
     let path = marker.source_root.join(".macluster-share-id");
-    match remote_path_type(&marker.server, &path)? {
+    match remote_path_type(&marker.server_id, &marker.server, &path)? {
         None => Ok(()),
         Some(kind) if kind == "Regular File" => {
             let quoted = node_admin::shell_quote(&path.to_string_lossy());
-            let contents =
-                node_admin::ssh_output(&marker.server, &format!("/bin/cat {quoted} 2>&1"), None)
-                    .map_err(|(_, error)| error)?;
+            let contents = reset_ssh_output(
+                &marker.server_id,
+                &marker.server,
+                &format!("reading share marker {}", path.display()),
+                &format!("/bin/cat {quoted} 2>&1"),
+            )
+            .map_err(|(_, error)| error)?;
             if !contents.status.success() {
                 return Err(format!(
                     "cannot read share marker {}: {}",
@@ -2856,8 +2961,8 @@ fn inspect_marker(marker: &MarkerSpec) -> Result<(), String> {
 }
 
 fn alias_is_exact(alias: &AliasSpec) -> AppResult<bool> {
-    let Some(kind) =
-        remote_path_type(&alias.server, &alias.mount_root).map_err(|error| (1, error))?
+    let Some(kind) = remote_path_type(&alias.server_id, &alias.server, &alias.mount_root)
+        .map_err(|error| (1, error))?
     else {
         return Ok(false);
     };
@@ -2874,12 +2979,12 @@ fn alias_is_exact(alias: &AliasSpec) -> AppResult<bool> {
         return Ok(false);
     }
     let path = node_admin::shell_quote(&alias.mount_root.to_string_lossy());
-    let link = node_admin::ssh_output(
+    let link = reset_ssh_output(
+        &alias.server_id,
         &alias.server,
+        &format!("reading alias {}", alias.mount_root.display()),
         &format!("/usr/bin/readlink {path} 2>&1"),
-        None,
-    )
-    .map_err(|(_, error)| (1, error))?;
+    )?;
     if !link.status.success() {
         return Err((
             1,
@@ -2923,7 +3028,7 @@ fn alias_cleanup_script(alias: &AliasSpec) -> String {
 #[cfg(test)]
 fn remove_alias(alias: &AliasSpec) -> AppResult<()> {
     let script = format!("set -e\n{}", alias_cleanup_script(alias));
-    let output = node_admin::ssh_output(&alias.server, &script, None)?;
+    let output = reset_ssh_output(&alias.server_id, &alias.server, "removing alias", &script)?;
     if output.status.success() {
         return Ok(());
     }
@@ -5199,6 +5304,88 @@ smb_user = "nas-user"
     }
 
     #[test]
+    fn reset_plan_skips_external_storage_for_aliases_and_client_exports() {
+        use macluster_core::config::ClusterConfig;
+
+        let config = ClusterConfig::parse(
+            r#"
+[cluster]
+name = "test"
+login_node = "login"
+default_queue = "default"
+shared_root = "/Users/Shared/macluster"
+share_uuid = "00000000-0000-4000-8000-000000000001"
+storage_server = "login"
+protocol_version = 1
+
+[queues.default]
+nodes = ["worker"]
+scheduler = "fifo"
+
+[nodes.login]
+host = "192.0.2.1"
+transport = "local"
+machine_uuid = "01234567-89ab-cdef-0123-456789abcdef"
+execution_uid = 501
+
+[nodes.worker]
+host = "192.0.2.2"
+transport = "ssh"
+
+[nodes.nas-01]
+host = "192.0.2.5"
+transport = "storage"
+"#,
+        )
+        .unwrap();
+        let nodes = reset_operational_nodes(&config);
+        let mut plan = ResetPlan {
+            active_nodes: nodes.keys().cloned().collect(),
+            nodes,
+            known_uuids: BTreeMap::new(),
+            mounts: Vec::new(),
+            exports: BTreeMap::new(),
+            markers: BTreeMap::new(),
+            aliases: Vec::new(),
+            remote_configs: Vec::new(),
+            remote_agent_states: Vec::new(),
+        };
+        let operation = crate::node_admin::ResetAdminOperation {
+            id: "pending-share".into(),
+            action: "share".into(),
+            connection_endpoint: None,
+            remote_config_path: None,
+            node_id: "login".into(),
+            endpoint: "share:tools:login:/Volumes/Tools:/Users/Shared/tools".into(),
+            machine_uuid: Some("00000000-0000-4000-8000-000000000002".into()),
+            phase: "SETUP_PENDING".into(),
+            old_config_sha256: Some("config-digest".into()),
+            candidate_config_sha256: None,
+            client_setup_may_have_run: false,
+        };
+
+        plan.add_pending_admin_resources(
+            &config,
+            vec![operation],
+            &BTreeMap::new(),
+            "config-digest",
+        )
+        .unwrap();
+        plan.add_client_export(
+            "nas-01",
+            &config.nodes["nas-01"],
+            "00000000-0000-4000-8000-000000000003",
+            Path::new("/export/data"),
+            "worker",
+            &config.nodes["worker"],
+        );
+
+        assert!(plan.aliases.iter().all(|alias| alias.server_id != "nas-01"));
+        assert!(plan.aliases.iter().any(|alias| alias.server_id == "worker"));
+        assert!(!plan.exports.contains_key("nas-01"));
+    }
+
+    #[test]
     fn reset_rejects_old_config_or_state_inside_shared_storage() {
         assert!(
             ensure_old_paths_are_outside_shared_root(
@@ -5686,6 +5873,21 @@ smb_user = "nas-user"
 
         assert_eq!(legacy.mode, ResetMode::RebuildAfterCleanup);
         assert!(legacy.target_context.is_some());
+    }
+
+    #[test]
+    fn reset_ssh_errors_include_node_and_operation_context() {
+        let message = super::format_reset_ssh_error(
+            "default-010",
+            "archiving remote agent state",
+            "node transport timed out",
+        );
+        assert_eq!(
+            message,
+            "reset failed while archiving remote agent state on default-010: node transport timed out"
+        );
+        assert!(super::REMOTE_AGENT_ARCHIVE_TIMEOUT >= std::time::Duration::from_secs(60));
+        assert!(super::REMOTE_STOP_LOG_SYNC_TIMEOUT > std::time::Duration::from_secs(15));
     }
 
     fn test_config(name: &str, uuid: &str) -> macluster_core::config::ClusterConfig {

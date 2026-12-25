@@ -54,7 +54,7 @@ fn client_requests(
                 config.storage_server
             )
         })?;
-    if primary_server.host != client_ip {
+    if primary_server.transport != Transport::Storage && primary_server.host != client_ip {
         grouped
             .entry(config.storage_server.to_string())
             .or_insert_with(Vec::new)
@@ -73,7 +73,7 @@ fn client_requests(
             .nodes
             .get(share.server.as_str())
             .ok_or_else(|| format!("NFS storage server '{}' is not configured", share.server))?;
-        if server.host == client_ip {
+        if server.transport == Transport::Storage || server.host == client_ip {
             continue;
         }
         grouped
@@ -366,6 +366,9 @@ pub(crate) fn revoke_all_registered_clients_with_nodes(
             .ok_or_else(|| format!("login-client registry entry {} disappeared", path.display()))?;
         for (server_id, requests) in client_requests(config, client_id, &client_ip)? {
             let server = storage_server_for_revocation(config, prepared_nodes, &server_id)?;
+            if server.transport == Transport::Storage {
+                continue;
+            }
             remove_managed_nfs_exports(server, &requests, &Id128::random().to_string()).map_err(
                 |error| {
                     format!(
@@ -416,7 +419,8 @@ mod tests {
 
     use super::{
         client_requests, forget_registered_client, parse_ssh_client_ipv4, read_registered_address,
-        registered_client_share_requests, storage_server_for_revocation, write_registered_address,
+        registered_client_share_requests, revoke_all_registered_clients_with_nodes,
+        storage_server_for_revocation, write_registered_address,
     };
 
     #[test]
@@ -653,6 +657,107 @@ share_uuid = "82d02835-f6ab-52b4-aaab-f90cafde9981"
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].node_id, "client-test");
         assert_eq!(requests[0].client_ip, "192.0.2.10");
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn client_requests_skip_external_storage_nfs_shares() {
+        let config = ClusterConfig::parse(
+            r#"
+[cluster]
+name = "client-access"
+login_node = "login"
+default_queue = "compute"
+shared_root = "/Users/Shared/macluster"
+share_uuid = "f779bcf5-ea85-5caa-9579-74b395f3cce5"
+storage_server = "login"
+protocol_version = 1
+
+[queues.compute]
+nodes = ["worker"]
+scheduler = "fifo"
+
+[nodes.login]
+host = "192.0.2.1"
+transport = "local"
+machine_uuid = "4c0f4722-1130-50cf-ae36-55ff1abb5146"
+execution_uid = 501
+
+[nodes.worker]
+host = "192.0.2.2"
+transport = "ssh"
+
+[nodes.nas-external]
+host = "192.0.2.5"
+transport = "storage"
+
+[shares.nas-nfs]
+protocol = "nfs"
+server = "nas-external"
+source_root = "/export/data"
+mount_root = "/Users/Shared/nas-data"
+share_uuid = "55fb9b02-ce96-5a69-8ad3-356563eff27b"
+"#,
+        )
+        .unwrap();
+
+        let grouped = client_requests(&config, "client-test", "192.0.2.10").unwrap();
+        assert_eq!(
+            grouped.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["login"]
+        );
+        assert!(!grouped.contains_key("nas-external"));
+    }
+
+    #[test]
+    fn revoke_all_registered_clients_skips_external_storage_nfs_shares() {
+        let state = std::env::temp_dir().join(format!(
+            "macluster-client-revoke-storage-{}",
+            Id128::random()
+        ));
+        write_registered_address(&state, "login-client", "192.0.2.1").unwrap();
+        let config = ClusterConfig::parse(
+            r#"
+[cluster]
+name = "client-access"
+login_node = "login"
+default_queue = "compute"
+shared_root = "/Users/Shared/macluster"
+share_uuid = "f779bcf5-ea85-5caa-9579-74b395f3cce5"
+storage_server = "login"
+protocol_version = 1
+
+[queues.compute]
+nodes = []
+scheduler = "fifo"
+
+[nodes.login]
+host = "192.0.2.1"
+transport = "local"
+machine_uuid = "4c0f4722-1130-50cf-ae36-55ff1abb5146"
+execution_uid = 501
+
+[nodes.nas-external]
+host = "192.0.2.5"
+transport = "storage"
+
+[shares.nas-nfs]
+protocol = "nfs"
+server = "nas-external"
+source_root = "/export/data"
+mount_root = "/Users/Shared/nas-data"
+share_uuid = "55fb9b02-ce96-5a69-8ad3-356563eff27b"
+"#,
+        )
+        .unwrap();
+
+        let revoked =
+            revoke_all_registered_clients_with_nodes(&config, &state, &BTreeMap::new()).unwrap();
+        assert_eq!(revoked, 1);
+        assert_eq!(
+            read_registered_address(&state, "login-client").unwrap(),
+            None
+        );
         std::fs::remove_dir_all(state).unwrap();
     }
 }

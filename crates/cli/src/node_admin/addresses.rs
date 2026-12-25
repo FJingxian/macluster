@@ -745,9 +745,19 @@ fn migrated_exports(
 fn export_groups(config: &ClusterConfig) -> BTreeMap<String, Vec<NfsExportRequest>> {
     let mut entries = Vec::new();
     for (node_id, node) in &config.nodes {
+        if node.transport == Transport::Storage {
+            continue;
+        }
         for (server_id, requests) in
             pending_managed_export_cleanup_plan(config, node_id, &node.host)
         {
+            if config
+                .nodes
+                .get(&server_id)
+                .is_some_and(|server| server.transport == Transport::Storage)
+            {
+                continue;
+            }
             entries.extend(
                 requests
                     .into_iter()
@@ -816,6 +826,9 @@ fn stage_address_agents(
 ) -> AppResult<String> {
     let mut candidate = source.to_owned();
     for (node_id, node) in &config.nodes {
+        if node.transport == Transport::Storage {
+            continue;
+        }
         let destination = if node.transport == Transport::Local {
             std::env::current_exe()
                 .map_err(io_error)?
@@ -953,6 +966,9 @@ fn migration_preflight(
     let node_ids = new.nodes.keys().cloned().collect();
     verify_registered_node_identities(new, &node_ids)?;
     for (node_id, connection) in &new.nodes {
+        if connection.transport == Transport::Storage {
+            continue;
+        }
         let mut agent = connection.clone();
         agent.remote_binary = old.nodes[node_id].remote_binary.clone();
         agent.remote_config = old.nodes[node_id].remote_config.clone();
@@ -1010,6 +1026,9 @@ fn run_migration(
     let result = (|| -> AppResult<()> {
         if migration.phase == "PLANNED" {
             for (node_id, connection) in &new.nodes {
+                if connection.transport == Transport::Storage {
+                    continue;
+                }
                 let step = format!("unmounted:{node_id}");
                 if migration.completed.contains(&step) {
                     continue;
@@ -1029,6 +1048,9 @@ fn run_migration(
                     continue;
                 }
                 let server = &new.nodes[&server_id];
+                if server.transport == Transport::Storage {
+                    continue;
+                }
                 let (original, pending) = read_nfs_exports_update_baseline(server)?;
                 let candidate = migrated_exports(
                     &original,
@@ -1061,6 +1083,9 @@ fn run_migration(
             let controller =
                 super::migration_controller_epoch(state_dir).map_err(|error| (1, error))?;
             for (node_id, connection) in &new.nodes {
+                if connection.transport == Transport::Storage {
+                    continue;
+                }
                 let step = format!("mounted:{node_id}");
                 if migration.completed.contains(&step) {
                     continue;
@@ -1086,7 +1111,7 @@ fn run_migration(
         if migration.phase == "SYNC" {
             let peer_source = compatible_agent_config(&migration.candidate_source)?;
             for (node_id, connection) in &new.nodes {
-                if connection.transport == Transport::Local {
+                if matches!(connection.transport, Transport::Local | Transport::Storage) {
                     continue;
                 }
                 let step = format!("synced:{node_id}");
@@ -1429,12 +1454,7 @@ fn check_addresses(
         .any(|interface| interface.address.to_string() == local_node.host);
     if !force_discovery
         && local_current
-        && config.nodes.iter().all(|(id, node)| {
-            inventory
-                .nodes
-                .get(id)
-                .is_some_and(|record| record.host == node.host)
-        })
+        && inventory_covers_operational_nodes(&config, &inventory)
         && inventory.config_digest
             == sha256_hex(source.as_bytes()).map_err(|error| (1, error.to_string()))?
         && inventory.checked_ms <= checked_at_ms
@@ -1648,6 +1668,19 @@ fn check_addresses(
     let result = begin_migration(config_path, state_dir, migration)?;
     write_json(&inventory_path, &inventory)?;
     Ok(result)
+}
+
+fn inventory_covers_operational_nodes(config: &ClusterConfig, inventory: &Inventory) -> bool {
+    config
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.transport != Transport::Storage)
+        .all(|(id, node)| {
+            inventory
+                .nodes
+                .get(id)
+                .is_some_and(|record| record.host == node.host)
+        })
 }
 
 #[cfg(test)]
@@ -1999,5 +2032,124 @@ mod tests {
         assert!(full_subnet_scan_due(last_scan_ms, last_scan_ms + 1, true));
         assert!(full_subnet_scan_due(0, 1, false));
         assert!(!full_subnet_scan_due(last_scan_ms, last_scan_ms - 1, false));
+    }
+
+    #[test]
+    fn address_migration_helpers_ignore_storage_only_nodes() {
+        let source = r#"
+[cluster]
+name = "lab"
+default_queue = "default"
+shared_root = "/Users/Shared/macluster"
+share_uuid = "00000000-0000-4000-8000-000000000001"
+storage_server = "login-01"
+protocol_version = 1
+
+[queues.default]
+nodes = ["default-001"]
+scheduler = "fifo"
+
+[nodes.login-01]
+host = "192.168.6.10"
+transport = "local"
+remote_binary = "/usr/local/bin/macluster"
+machine_uuid = "01234567-89ab-cdef-0123-456789abcdef"
+execution_uid = 501
+
+[nodes.default-001]
+host = "192.168.6.174"
+transport = "ssh"
+remote_binary = "/usr/local/bin/macluster"
+machine_uuid = "11234567-89ab-cdef-0123-456789abcdef"
+execution_uid = 501
+
+[nodes.nas-192-168-6-160]
+host = "192.168.6.160"
+transport = "storage"
+remote_binary = "/usr/local/bin/macluster"
+
+[shares.wdisk]
+protocol = "nfs"
+server = "nas-192-168-6-160"
+source_root = "/srv/macluster-storage"
+mount_root = "/Volumes/wdisk"
+share_uuid = "00000000-0000-4000-8000-000000000002"
+"#;
+        let config = ClusterConfig::parse(source).expect("parse cluster config with storage node");
+
+        // 1. Export planning must not treat the NAS as an NFS client or managed macOS server.
+        let groups = export_groups(&config);
+        assert!(!groups.contains_key("nas-192-168-6-160"));
+        for requests in groups.values() {
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| request.node_id != "nas-192-168-6-160"),
+                "storage-only node must not appear as an NFS export client: {requests:?}"
+            );
+        }
+
+        // 2. Inventory freshness fast-path must not miss cache just because NAS is absent.
+        let mut inventory = Inventory::default();
+        inventory.nodes.insert(
+            "login-01".into(),
+            AddressRecord {
+                machine_uuid: "01234567-89ab-cdef-0123-456789abcdef".into(),
+                host: "192.168.6.10".into(),
+                mac: None,
+            },
+        );
+        inventory.nodes.insert(
+            "default-001".into(),
+            AddressRecord {
+                machine_uuid: "11234567-89ab-cdef-0123-456789abcdef".into(),
+                host: "192.168.6.174".into(),
+                mac: None,
+            },
+        );
+        assert!(inventory_covers_operational_nodes(&config, &inventory));
+        inventory.nodes.get_mut("default-001").unwrap().host = "192.168.6.200".into();
+        assert!(!inventory_covers_operational_nodes(&config, &inventory));
+
+        // 3. Staging agents on a local + storage config must skip the storage node cleanly.
+        let local_and_storage_source = r#"
+[cluster]
+name = "lab"
+default_queue = "default"
+shared_root = "/Users/Shared/macluster"
+share_uuid = "00000000-0000-4000-8000-000000000001"
+storage_server = "login-01"
+protocol_version = 1
+
+[queues.default]
+nodes = ["login-01"]
+scheduler = "fifo"
+
+[nodes.login-01]
+host = "192.168.6.10"
+transport = "local"
+remote_binary = "/usr/local/bin/macluster"
+machine_uuid = "01234567-89ab-cdef-0123-456789abcdef"
+execution_uid = 501
+
+[nodes.nas-192-168-6-160]
+host = "192.168.6.160"
+transport = "storage"
+remote_binary = "/usr/local/bin/macluster"
+"#;
+        let local_and_storage = ClusterConfig::parse(local_and_storage_source).unwrap();
+        let staged = stage_address_agents(&local_and_storage, local_and_storage_source, "op-test")
+            .expect("staging address agents must skip storage-only nodes");
+        let parsed = ClusterConfig::parse(&staged).unwrap();
+        assert_eq!(
+            parsed.nodes["nas-192-168-6-160"].remote_binary,
+            "/usr/local/bin/macluster"
+        );
+
+        // 4. Reachable node probing must ignore storage-only nodes even when all keys are passed.
+        let all_keys = local_and_storage.nodes.keys().cloned().collect::<BTreeSet<_>>();
+        let reachable = super::reachable_configured_node_ids(&local_and_storage, &all_keys);
+        assert!(!reachable.contains("nas-192-168-6-160"));
+        assert!(reachable.contains("login-01"));
     }
 }

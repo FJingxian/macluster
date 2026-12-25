@@ -1016,7 +1016,8 @@ impl RuntimeState {
         }
 
         for (node_id, node) in &self.nodes {
-            if !service.node_is_maintenance_scoped(node_id)
+            if node.storage_only
+                || !service.node_is_maintenance_scoped(node_id)
                 || deferred_nodes.contains(node_id.as_str())
             {
                 continue;
@@ -7025,6 +7026,50 @@ scheduler = "fifo"
                 .is_ok(),
             "Agent maintenance must activate the new path while the queued snapshot waits to resume"
         );
+        drop(runtime);
+        drop(service);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cluster_maintenance_ignores_storage_only_nodes() {
+        use crate::ControllerService;
+        use macluster_core::config::Transport;
+        use macluster_core::storage::Storage;
+        use std::fs;
+
+        let root = std::env::temp_dir().join(format!(
+            "macluster-maintenance-storage-only-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let mut config = simulated_fleet_config(&root, 2);
+        config.nodes.get_mut("node-001").unwrap().transport = Transport::Storage;
+        let storage = Storage::open(root.join("controller")).unwrap();
+        let mut service = ControllerService::new(config, storage, IsolatedNodeTransport).unwrap();
+        let mut runtime = RuntimeState::new(&service, Duration::from_secs(1)).unwrap();
+        let now = Instant::now();
+        runtime.nodes.get_mut("node-000").unwrap().status = Some(NodeStatusCache {
+            online: true,
+            occupied: false,
+            sampled_at: now,
+        });
+        // Storage-only nodes are never probed, so their status stays None.
+        assert!(runtime.nodes["node-001"].storage_only);
+        assert!(runtime.nodes["node-001"].status.is_none());
+
+        service.set_maintenance_scope(Some(MaintenanceScope::Cluster));
+        assert!(!service.node_is_maintenance_scoped("node-001"));
+        assert!(service.node_is_maintenance_scoped("node-000"));
+        let blockers = runtime
+            .maintenance_blockers(&service, &MaintenanceScope::Cluster)
+            .unwrap();
+        assert!(
+            blockers.is_empty(),
+            "storage-only nodes must never block cluster maintenance: {blockers:?}"
+        );
+
         drop(runtime);
         drop(service);
         fs::remove_dir_all(root).unwrap();

@@ -79,10 +79,51 @@ pub(crate) fn ensure_smb_share_visible(server_host: &str, source: &str) -> Resul
     {
         return Ok(());
     }
-    Err(format!(
-        "SMB share '{share}' does not exist on {server_host}. This is not a password error. Available shares: {}. Use `smb://{server_host}/SHARE/...` with one of those names.",
-        shares.join(", ")
-    ))
+    Err(format_missing_smb_share_error(server_host, source, &shares))
+}
+
+const MAX_SMB_SUGGESTED_PATHS: usize = 20;
+
+pub(crate) fn format_missing_smb_share_error(
+    server_host: &str,
+    requested_source: &str,
+    available_shares: &[String],
+) -> String {
+    let trimmed = requested_source.trim_matches('/');
+    let share = trimmed.split('/').next().unwrap_or_default();
+    let requested_display = format!("/{trimmed}");
+    let failing_display = format!("/{share}");
+    let header = if requested_display != failing_display {
+        format!(
+            "SMB path '{requested_display}' was not found on {server_host} ('{failing_display}' does not exist). This is not a password error."
+        )
+    } else {
+        format!(
+            "SMB share '{failing_display}' was not found on {server_host}. This is not a password error."
+        )
+    };
+    let mut unique = BTreeSet::new();
+    for candidate in available_shares {
+        let cleaned = candidate.trim_matches('/');
+        if !cleaned.is_empty() {
+            unique.insert(format!("/{cleaned}"));
+        }
+    }
+    if unique.is_empty() {
+        format!(
+            "{header} Check available shares with `/usr/bin/smbutil view -N //{server_host}` and use `smb://{server_host}/SHARE/...`."
+        )
+    } else {
+        let total = unique.len();
+        let mut shown: Vec<String> = unique.into_iter().take(MAX_SMB_SUGGESTED_PATHS).collect();
+        if total > MAX_SMB_SUGGESTED_PATHS {
+            shown.push(format!("... ({} more)", total - MAX_SMB_SUGGESTED_PATHS));
+        }
+        format!(
+            "{header} Mountable paths at '/': {}. Use `smb://{server_host}<path>` with one of those paths.",
+            shown.join(", ")
+        )
+    }
 }
 
 fn parse_smbutil_shares(output: &str) -> Vec<String> {
@@ -482,6 +523,14 @@ pub(crate) trait SmbAuthenticator {
         account: &str,
         password: &SecretString,
     ) -> Result<(), SmbAuthError>;
+
+    fn list_shares(
+        &self,
+        _account: &str,
+        _password: &SecretString,
+    ) -> Result<Vec<String>, SmbAuthError> {
+        Ok(Vec::new())
+    }
 }
 
 struct PtySmbAuthenticator {
@@ -518,6 +567,25 @@ impl SmbAuthenticator for PtySmbAuthenticator {
             NodeKeychainError::Timeout(_) => SmbAuthError::Timeout,
             other => SmbAuthError::Pty(other),
         })
+    }
+
+    fn list_shares(
+        &self,
+        account: &str,
+        password: &SecretString,
+    ) -> Result<Vec<String>, SmbAuthError> {
+        let target = format!("//{account}@{}", self.server_host);
+        let output = run_password_pty_output(
+            Path::new("/usr/bin/smbutil"),
+            &["view".into(), target],
+            password,
+            SMB_AUTH_TIMEOUT,
+        )
+        .map_err(|error| match error {
+            NodeKeychainError::Timeout(_) => SmbAuthError::Timeout,
+            other => SmbAuthError::Pty(other),
+        })?;
+        Ok(parse_smbutil_shares(&output))
     }
 }
 
@@ -705,16 +773,12 @@ fn ensure_smb_mount_credential_with(
                     ));
                 }
                 Err(error) if error.failure_kind() == SmbAuthFailureKind::ShareNotFound => {
-                    let share = uri
-                        .source
-                        .trim_start_matches('/')
-                        .split('/')
-                        .next()
-                        .unwrap_or_default();
+                    let shares = authenticator.list_shares(account, &password).unwrap_or_default();
                     return Err(CredentialWorkflowError::Authentication(
-                        SmbAuthError::ShareNotFound(format!(
-                            "SMB share '{share}' was not found on {}. This is not a password error; check the share name with `/usr/bin/smbutil view -N //{}` and use `smb://{}/{}/...`.",
-                            key.server_host, key.server_host, key.server_host, share
+                        SmbAuthError::ShareNotFound(format_missing_smb_share_error(
+                            &key.server_host,
+                            &uri.source,
+                            &shares,
                         )),
                     ));
                 }
@@ -1462,6 +1526,15 @@ fn run_password_pty(
     password: &SecretString,
     timeout: Duration,
 ) -> Result<(), NodeKeychainError> {
+    run_password_pty_output(program, args, password, timeout).map(|_| ())
+}
+
+fn run_password_pty_output(
+    program: &Path,
+    args: &[String],
+    password: &SecretString,
+    timeout: Duration,
+) -> Result<String, NodeKeychainError> {
     let pty_system = native_pty_system();
     let pair = pty_system
         .openpty(PtySize::default())
@@ -1564,7 +1637,7 @@ fn run_password_pty(
     drop(writer);
     let _ = reader_thread.join();
     if status.success() {
-        Ok(())
+        Ok(String::from_utf8_lossy(&output).into_owned())
     } else {
         Err(NodeKeychainError::SecurityFailed {
             action: pty_action_name(program, args),
@@ -2681,5 +2754,51 @@ mod tests {
             ),
             "add-internet-password"
         );
+    }
+
+    #[test]
+    fn share_not_found_lists_available_mountable_paths_at_highest_failing_level() {
+        struct MissingShareAuthenticator;
+        impl SmbAuthenticator for MissingShareAuthenticator {
+            fn validate(
+                &self,
+                _uri: &StorageUri,
+                _account: &str,
+                _password: &SecretString,
+            ) -> Result<(), SmbAuthError> {
+                Err(SmbAuthError::ShareNotFound("share not found".into()))
+            }
+
+            fn list_shares(
+                &self,
+                _account: &str,
+                _password: &SecretString,
+            ) -> Result<Vec<String>, SmbAuthError> {
+                Ok(vec!["jxfu".into(), "data".into()])
+            }
+        }
+
+        let config = workflow_config();
+        let nodes = workflow_nodes();
+        let uri = StorageUri::parse("smb://nas-01/wdisk/test").unwrap();
+        let error = ensure_smb_mount_credential_with(
+            &config,
+            &uri,
+            "smb-user",
+            false,
+            &nodes,
+            &FakePrompt {
+                count: Arc::new(AtomicUsize::new(0)),
+                result: Ok(SecretString::new("correct-secret")),
+            },
+            &MissingShareAuthenticator,
+            &FakeMaster::default(),
+            &workflow_distributor(),
+        )
+        .unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("SMB path '/wdisk/test' was not found on 192.0.2.20 ('/wdisk' does not exist)"), "{text}");
+        assert!(text.contains("Mountable paths at '/': /data, /jxfu"), "{text}");
+        assert!(!text.contains("smb://192.0.2.20/wdisk/"), "{text}");
     }
 }

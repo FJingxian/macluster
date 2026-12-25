@@ -122,6 +122,14 @@ impl<T: NodeTransport> ControllerService<T> {
     }
 
     pub(crate) fn node_is_maintenance_scoped(&self, node_id: &str) -> bool {
+        if self
+            .config
+            .nodes
+            .get(node_id)
+            .is_some_and(|node| node.transport == macluster_core::config::Transport::Storage)
+        {
+            return false;
+        }
         match self.maintenance_scope.as_ref() {
             Some(MaintenanceScope::Cluster | MaintenanceScope::ClusterExceptUnreachable(_)) => true,
             Some(MaintenanceScope::Nodes(nodes)) => {

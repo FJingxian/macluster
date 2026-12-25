@@ -1,6 +1,7 @@
 //! Local administrative transitions, serialized with normal agent requests.
 use super::*;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileTypeExt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -408,6 +409,10 @@ fn copy_tree(source: &Path, target: &Path) -> Result<(), AgentError> {
             .open(target)?;
         io::copy(&mut File::open(source)?, &mut output)?;
         output.sync_all()?;
+    } else if metadata.file_type().is_socket() {
+        // Stale interactive job sockets (for example pty.sock) carry no state
+        // and cannot be copied as regular files; skip them while archiving.
+        return Ok(());
     } else {
         return Err(AgentError::State(
             "unsupported entry in agent archive".into(),
@@ -572,9 +577,14 @@ fn same_tree(left: &Path, right: &Path) -> Result<bool, AgentError> {
     if !a.is_dir() || !b.is_dir() {
         return Ok(false);
     }
-    let mut names = fs::read_dir(left)?
-        .map(|entry| entry.map(|e| e.file_name()))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut names = Vec::new();
+    for entry in fs::read_dir(left)? {
+        let entry = entry?;
+        if entry.file_type()?.is_socket() {
+            continue;
+        }
+        names.push(entry.file_name());
+    }
     let mut other = fs::read_dir(right)?
         .map(|entry| entry.map(|e| e.file_name()))
         .collect::<Result<Vec<_>, _>>()?;
@@ -998,5 +1008,33 @@ mod tests {
         assert_eq!(current_controller(&state).unwrap(), Some(returning_a));
         assert!(!read_store(&state).unwrap().reset_fence);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn archive_skips_stale_unix_sockets_in_job_directories() {
+        let (root, orig_state) = fixture(true, false);
+        let short_root = PathBuf::from(format!("/tmp/mc-s-{}", &Id128::random().to_string()[..8]));
+        fs::create_dir_all(&short_root).unwrap();
+        let state = short_root.join("a");
+        fs::rename(&orig_state, &state).unwrap();
+        let job_id = read_store(&state).unwrap().active.unwrap().job_id;
+        let job_dir = state.join("jobs").join(job_id.to_string());
+        fs::create_dir_all(&job_dir).unwrap();
+        let sock = job_dir.join("pty.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        drop(listener);
+        assert!(fs::symlink_metadata(&sock).unwrap().file_type().is_socket());
+
+        let archive = short_root.join("archive");
+        assert_eq!(
+            archive_idle_namespace(&state, &archive, NS, false).unwrap(),
+            ArchiveOutcome::Archived
+        );
+        assert!(archive.join("agent-state.json").is_file());
+        assert!(!archive.join("jobs").join(job_id.to_string()).join("pty.sock").exists());
+        assert!(!state.join("jobs").exists());
+
+        let _ = fs::remove_dir_all(&short_root);
+        let _ = fs::remove_dir_all(&root);
     }
 }

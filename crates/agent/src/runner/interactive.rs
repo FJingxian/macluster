@@ -892,7 +892,6 @@ fn supervise_pty(
     let mut child_status = None;
     let mut pty_eof = false;
     let mut attachment_open = true;
-    let mut kill_started = false;
     let mut next_sample = Instant::now();
     let mut last_output_at = next_sample;
     let mut last_heartbeat_at = next_sample;
@@ -958,19 +957,16 @@ fn supervise_pty(
         if let Some((state, reason, began)) = termination.as_ref() {
             if *state == JobState::Cancelled && record.force_cancel {
                 super::signal_group(pgid, libc::SIGKILL);
-                kill_started = true;
             } else if reason == "interactive attachment closed"
                 && began.elapsed() >= Duration::from_secs(2)
             {
                 super::signal_group(pgid, libc::SIGKILL);
-                kill_started = true;
             } else if reason == "interactive attachment closed"
                 && began.elapsed() >= Duration::from_secs(1)
             {
                 super::signal_group(pgid, libc::SIGTERM);
             } else if began.elapsed() >= Duration::from_secs(30) {
                 super::signal_group(pgid, libc::SIGKILL);
-                kill_started = true;
             }
             let _ = reason;
         }
@@ -984,15 +980,21 @@ fn supervise_pty(
             }
         }
 
+        let terminating = termination.is_some();
+        if terminating && pending_output.len() >= MAX_PENDING_BYTES {
+            pending_output.clear();
+        }
+
         if attachment_open {
             let mut fds = [
                 libc::pollfd {
                     fd: master.as_raw_fd(),
-                    events: if pty_eof || pending_output.len() >= MAX_PENDING_BYTES {
-                        0
-                    } else {
-                        libc::POLLIN | libc::POLLHUP | libc::POLLERR
-                    },
+                    events: pty_master_poll_events(
+                        pty_eof,
+                        attachment_open,
+                        terminating,
+                        pending_output.len(),
+                    ),
                     revents: 0,
                 },
                 libc::pollfd {
@@ -1022,7 +1024,7 @@ fn supervise_pty(
                     log_session.as_deref_mut(),
                     &mut pending_output,
                     &mut pty_eof,
-                    attachment_open,
+                    attachment_open && !terminating,
                 )?;
             }
             if fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
@@ -1081,11 +1083,12 @@ fn supervise_pty(
         } else {
             let mut fds = [libc::pollfd {
                 fd: master.as_raw_fd(),
-                events: if pty_eof || pending_output.len() >= MAX_PENDING_BYTES {
-                    0
-                } else {
-                    libc::POLLIN | libc::POLLHUP | libc::POLLERR
-                },
+                events: pty_master_poll_events(
+                    pty_eof,
+                    false,
+                    terminating,
+                    pending_output.len(),
+                ),
                 revents: 0,
             }];
             let polled = unsafe { libc::poll(fds.as_mut_ptr(), 1, 100) };
@@ -1110,7 +1113,7 @@ fn supervise_pty(
         flush_input(master, &mut pending_input)?;
         if let Some(status) = child_status
             && pty_eof
-            && (pending_output.is_empty() || !attachment_open)
+            && (pending_output.is_empty() || !attachment_open || terminating)
         {
             if let Some((state, reason, _)) = termination {
                 return Ok(TaskResult {
@@ -1133,10 +1136,22 @@ fn supervise_pty(
                 }
             });
         }
-        if kill_started && child_status.is_none() {
-            child_status = Some(child.wait()?);
-        }
     }
+}
+
+fn pty_master_poll_events(
+    pty_eof: bool,
+    attachment_open: bool,
+    terminating: bool,
+    pending_output_len: usize,
+) -> i16 {
+    if pty_eof {
+        return 0;
+    }
+    if attachment_open && !terminating && pending_output_len >= MAX_PENDING_BYTES {
+        return 0;
+    }
+    libc::POLLIN | libc::POLLHUP | libc::POLLERR
 }
 
 fn read_pty_output(
@@ -2521,6 +2536,80 @@ mod tests {
         runner.join().unwrap();
         attach.join().unwrap();
         drop(terminal_master);
+        let record = crate::active_record(&state_dir, 1, token).unwrap();
+        assert_eq!(record.terminal_state, Some(JobState::Cancelled));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pty_master_poll_events_keeps_draining_during_termination_or_detach() {
+        let drain = libc::POLLIN | libc::POLLHUP | libc::POLLERR;
+        // Normal attached execution still applies backpressure at MAX_PENDING_BYTES.
+        assert_eq!(pty_master_poll_events(false, true, false, MAX_PENDING_BYTES), 0);
+        assert_eq!(pty_master_poll_events(false, true, false, MAX_PENDING_BYTES - 1), drain);
+        // Detach or termination must keep draining the PTY master so closing children never stall.
+        assert_eq!(pty_master_poll_events(false, false, false, MAX_PENDING_BYTES), drain);
+        assert_eq!(pty_master_poll_events(false, true, true, MAX_PENDING_BYTES), drain);
+        assert_eq!(pty_master_poll_events(true, true, true, 0), 0);
+    }
+
+    #[test]
+    fn termination_drains_pty_even_when_attachment_stalls_at_backpressure_limit() {
+        let (root, state_dir, token) = ready_interactive_state(
+            Some("i=0; while [ $i -lt 50000 ]; do printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n'; i=$((i+1)); done; exec /bin/sleep 60\n"),
+            None,
+        );
+        let runner = run_in_thread(state_dir.clone(), token);
+        let socket = state_dir.join("jobs/1/pty.sock");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stalled_client = loop {
+            match UnixStream::connect(&socket) {
+                Ok(stream) => break stream,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        || error.kind() == std::io::ErrorKind::ConnectionRefused =>
+                {
+                    assert!(Instant::now() < deadline, "PTY socket was not created");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("could not connect to PTY socket: {error}"),
+            }
+        };
+        let mut handshake = Vec::with_capacity(53);
+        handshake.extend_from_slice(ATTACH_MAGIC);
+        handshake.extend_from_slice(&1_u64.to_be_bytes());
+        handshake.extend_from_slice(&24_u16.to_be_bytes());
+        handshake.extend_from_slice(&80_u16.to_be_bytes());
+        handshake.extend_from_slice(token.to_string().as_bytes());
+        stalled_client.write_all(&handshake).unwrap();
+        let mut response = [1_u8; 1];
+        stalled_client.read_exact(&mut response).unwrap();
+        assert_eq!(response, [0]);
+
+        // Deliberately stop reading from stalled_client while the child floods the PTY.
+        let start_deadline = Instant::now() + Duration::from_secs(5);
+        while crate::active_record(&state_dir, 1, token)
+            .unwrap()
+            .child_pid
+            .is_none()
+        {
+            assert!(Instant::now() < start_deadline, "interactive child did not start");
+            thread::sleep(Duration::from_millis(20));
+        }
+        thread::sleep(Duration::from_millis(300));
+
+        // Trigger cancellation while the attachment stays open and unread.
+        crate::mark_termination_cause(
+            &state_dir,
+            1,
+            token,
+            JobState::Cancelled,
+            "interactive attachment closed",
+        )
+        .unwrap();
+
+        runner.join().unwrap();
+        drop(stalled_client);
         let record = crate::active_record(&state_dir, 1, token).unwrap();
         assert_eq!(record.terminal_state, Some(JobState::Cancelled));
         fs::remove_dir_all(root).unwrap();

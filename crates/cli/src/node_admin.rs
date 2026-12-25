@@ -92,7 +92,7 @@ const NFS_ADMIN_VERSION_PATH: &str =
 /// Bump when the root-owned NFS admin implementation changes. This revision
 /// is independent from the wire protocol version and forces helper refreshes
 /// on every affected Mac.
-const NFS_ADMIN_CLI_REVISION: &str = "nfs-admin-19";
+const NFS_ADMIN_CLI_REVISION: &str = "nfs-admin-20";
 const POWER_HELPER_REVISION: &str = "power-4";
 const NFS_ADMIN_SOCKET_PATH: &str = "/var/run/org.macluster.nfs-admin.sock";
 const NFS_CLIENT_SUDOERS_PATH: &str = "/private/etc/sudoers.d/macluster_nfs_client";
@@ -8816,7 +8816,7 @@ fn persistent_mount_batch_script_with_binary(
     }
     script.push_str(&mount_batch_rollback_script(requests));
     script.push_str(&client_mount_batch_script(requests).unwrap_or_default());
-    for request in requests {
+    for (index, request) in requests.iter().enumerate() {
         let recovery_script = if request.needs_mount {
             crate::nfs_recovery::install_script(
                 &request.source,
@@ -8837,6 +8837,9 @@ fn persistent_mount_batch_script_with_binary(
             )
         };
         script.push_str(&recovery_script);
+        if request.needs_mount {
+            script.push_str(&format!("macluster_recovery_installed_{index}=1\n"));
+        }
     }
     (!script.is_empty()).then_some(script)
 }
@@ -8844,7 +8847,8 @@ fn persistent_mount_batch_script_with_binary(
 fn mount_batch_rollback_script(requests: &[ClientMountRequest]) -> String {
     let created = requests
         .iter()
-        .filter(|request| request.needs_mount)
+        .enumerate()
+        .filter(|(_, request)| request.needs_mount)
         .collect::<Vec<_>>();
     if created.is_empty() {
         return String::new();
@@ -8854,14 +8858,14 @@ fn mount_batch_rollback_script(requests: &[ClientMountRequest]) -> String {
     let mut script = String::from(
         "macluster_rollback_mounts() {\n    status=$?\n    trap - EXIT\n    set +e\n    if [ \"$status\" -ne 0 ]; then\n",
     );
-    for request in created.into_iter().rev() {
+    for (index, request) in created.into_iter().rev() {
         let cleanup = crate::nfs_recovery::cleanup_script(
             &request.source,
             &request.mount_root,
             &request.share_uuid,
         );
         script.push_str(&format!(
-            "        if ! ( {cleanup} ); then echo {}; fi\n",
+            "        if [ \"${{macluster_recovery_installed_{index}:-0}}\" = 1 ]; then\n            if ! ( {cleanup} ); then echo {}; fi\n        fi\n",
             shell_quote(&format!(
                 "rollback could not remove NFS recovery service for {}",
                 request.mount_root.display()
@@ -10529,7 +10533,7 @@ fn ensure_remote_config(
         candidate,
         operation_id,
         state_dir,
-        check_remote_idle,
+        check_remote_idle_for_config_sync,
     )
 }
 
@@ -11351,7 +11355,7 @@ pub(crate) fn ssh_output(
     ssh_output_with_timeout(node, script, input, CONNECT_TIMEOUT)
 }
 
-fn ssh_output_with_timeout(
+pub(crate) fn ssh_output_with_timeout(
     node: &NodeConfig,
     script: &str,
     input: Option<&[u8]>,
@@ -14000,7 +14004,12 @@ fn remove_pending_share(config_path: &Path, state_dir: &Path, share_id: &str) ->
                 continue;
             }
             verify_registered_node_identity(node_id, node, &state)?;
-            check_remote_idle(node, node_id, &config_path)?;
+            check_remote_idle_for_action(
+                node,
+                node_id,
+                &config_path,
+                &format!("cancel pending share {share_id}"),
+            )?;
         }
 
         let source = format!("{}:{}", server.host, source_root.display());
@@ -14522,7 +14531,12 @@ fn retry_deferred_share_marker_cleanup(
             deferred.push(format!("{}:{} ({error})", entry.node_id, entry.source_root));
             continue;
         }
-        if let Err((_, error)) = check_remote_idle(node, &entry.node_id, config_path) {
+        if let Err((_, error)) = check_remote_idle_for_action(
+            node,
+            &entry.node_id,
+            config_path,
+            &format!("clean up deferred share {}", entry.share_id),
+        ) {
             deferred.push(format!("{}:{} ({error})", entry.node_id, entry.source_root));
             continue;
         }
@@ -15178,7 +15192,12 @@ fn retry_deferred_share_client_cleanup(
             deferred.push(format!("{} ({error})", entry.node_id));
             continue;
         }
-        if let Err((_, error)) = check_remote_idle(node, &entry.node_id, config_path) {
+        if let Err((_, error)) = check_remote_idle_for_action(
+            node,
+            &entry.node_id,
+            config_path,
+            &format!("unmount deferred share {}", entry.share_id),
+        ) {
             deferred.push(format!("{} ({error})", entry.node_id));
             continue;
         }
@@ -15328,7 +15347,12 @@ fn retry_deferred_share_export_cleanup(
             deferred.push(format!("{} ({error})", entry.node_id));
             continue;
         }
-        if let Err((_, error)) = check_remote_idle(server, &entry.node_id, config_path) {
+        if let Err((_, error)) = check_remote_idle_for_action(
+            server,
+            &entry.node_id,
+            config_path,
+            &format!("clean up deferred export for share {}", entry.share_id),
+        ) {
             deferred.push(format!("{} ({error})", entry.node_id));
             continue;
         }
@@ -15833,7 +15857,12 @@ fn remove_registered_share(
                 }
                 return Err((1, error));
             }
-            if let Err((_, error)) = check_remote_idle(node, node_id, &config_path) {
+            if let Err((_, error)) = check_remote_idle_for_action(
+                node,
+                node_id,
+                &config_path,
+                &format!("unmount share {share_id}"),
+            ) {
                 if share_removal_ssh_unavailable(&error) {
                     eprintln!(
                         "Warning: SSH to {node_id} became unavailable during share removal; its mount and config cleanup will be deferred: {error}"
@@ -17622,10 +17651,18 @@ fn detach_node_from_queues(
     Ok(candidate)
 }
 
-pub(crate) fn check_remote_idle(
+fn format_remote_not_idle_error(node_id: &str, action: Option<&str>, reason: &str) -> String {
+    match action {
+        Some(action) => format!("cannot {action} while {node_id} is busy; {reason}"),
+        None => format!("cannot remove {node_id}; {reason}"),
+    }
+}
+
+fn check_remote_idle_impl(
     node: &NodeConfig,
     node_id: &str,
     local_config_path: &Path,
+    action: Option<&str>,
 ) -> AppResult<()> {
     if node.transport == Transport::Storage {
         return Ok(());
@@ -17638,17 +17675,50 @@ pub(crate) fn check_remote_idle(
         phase => {
             return Err((
                 1,
-                format!("cannot remove {node_id}; remote execution state is {phase:?}"),
+                format_remote_not_idle_error(
+                    node_id,
+                    action,
+                    &format!("remote execution state is {phase:?}"),
+                ),
             ));
         }
     }
     if status.log_sync_pending {
         return Err((
             1,
-            format!("cannot remove {node_id}; remote job logs are still pending synchronization"),
+            format_remote_not_idle_error(
+                node_id,
+                action,
+                "remote job logs are still pending synchronization",
+            ),
         ));
     }
     Ok(())
+}
+
+pub(crate) fn check_remote_idle(
+    node: &NodeConfig,
+    node_id: &str,
+    local_config_path: &Path,
+) -> AppResult<()> {
+    check_remote_idle_impl(node, node_id, local_config_path, None)
+}
+
+fn check_remote_idle_for_action(
+    node: &NodeConfig,
+    node_id: &str,
+    local_config_path: &Path,
+    action: &str,
+) -> AppResult<()> {
+    check_remote_idle_impl(node, node_id, local_config_path, Some(action))
+}
+
+fn check_remote_idle_for_config_sync(
+    node: &NodeConfig,
+    node_id: &str,
+    local_config_path: &Path,
+) -> AppResult<()> {
+    check_remote_idle_for_action(node, node_id, local_config_path, "update remote cluster config")
 }
 
 fn verify_existing_node_for_enrollment(
@@ -17658,7 +17728,9 @@ fn verify_existing_node_for_enrollment(
 ) -> AppResult<String> {
     let (identity, idle) = thread::scope(|scope| {
         let identity = scope.spawn(|| remote_machine_uuid(node));
-        let idle = scope.spawn(|| check_remote_idle(node, node_id, local_config_path));
+        let idle = scope.spawn(|| {
+            check_remote_idle_for_action(node, node_id, local_config_path, "enroll node")
+        });
         let identity = identity
             .join()
             .map_err(|_| (1, "existing-node identity probe panicked".into()));
@@ -17682,7 +17754,12 @@ fn check_configured_nodes_idle(config: &ClusterConfig, config_path: &Path) -> Ap
     let results = run_bounded_node_jobs(jobs, MAX_NODE_PROBE_WORKERS, |(node_id, node)| {
         (
             node_id.clone(),
-            check_remote_idle(node, node_id, config_path),
+            check_remote_idle_for_action(
+                node,
+                node_id,
+                config_path,
+                "update cluster queue membership",
+            ),
         )
     });
     for (_, result) in results {
@@ -21490,9 +21567,13 @@ fn register_smb_share(
             }
             credential_plan = Some(plan);
         }
+        let (share_name, full_source) = smb_share_parts(&share)?;
+        let (_, requested_subpath) = full_source.split_once('/').unwrap_or((full_source.as_str(), ""));
         let mount_script = smb_mount_script(&config.share_uuid, &share, server)?;
         let helper_operation_id = Id128::random().to_string();
         let mut mounted_any = false;
+        let mut mounted_nodes = Vec::new();
+        let mut subpath_verified = requested_subpath.is_empty() || repairing;
         for (node_id, node) in smb_client_nodes(&config, uri.server.as_str()) {
             // The credential preflight intentionally skips nodes that fail a
             // fast TCP reachability probe. A later probe can succeed, so verify
@@ -21552,6 +21633,36 @@ fn register_smb_share(
                 eprintln!("Warning: SMB mount on {node_id} was deferred: {error}");
                 deferred_clients.insert(node_id.clone());
                 continue;
+            }
+            mounted_nodes.push(node);
+            if !subpath_verified && node.transport == Transport::Local {
+                let smb_source = format!("//{}@{}/{}", smb_user, server.host, share_name);
+                let backing_root = Command::new("/sbin/mount")
+                    .output()
+                    .ok()
+                    .filter(|output| output.status.success())
+                    .and_then(|output| {
+                        existing_smb_mount_for_source(
+                            &String::from_utf8_lossy(&output.stdout),
+                            &smb_source,
+                        )
+                    })
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| smb_backing_path(&share.share_uuid));
+                if let Err(error) = verify_mounted_smb_subpath(
+                    &backing_root,
+                    &server.host,
+                    &share_name,
+                    requested_subpath,
+                ) {
+                    if let Ok(cleanup) = smb_unmount_script(&share, false) {
+                        for mounted_node in &mounted_nodes {
+                            let _ = run_smb_user_script(mounted_node, &cleanup);
+                        }
+                    }
+                    return Err((1, error));
+                }
+                subpath_verified = true;
             }
             mounted_any = true;
             deferred_clients.remove(node_id);
@@ -21624,6 +21735,76 @@ fn register_smb_share(
         }
     }
     finish_node_maintenance(maintenance, result)
+}
+
+const MAX_MOUNTABLE_SUBPATH_SUGGESTIONS: usize = 20;
+
+fn verify_mounted_smb_subpath(
+    backing_root: &Path,
+    server_host: &str,
+    share_name: &str,
+    subpath: &str,
+) -> Result<(), String> {
+    let share_prefix = format!("/{}", share_name.trim_matches('/'));
+    let components: Vec<&str> = subpath
+        .split('/')
+        .filter(|component| !component.is_empty())
+        .collect();
+    if components.is_empty() {
+        return Ok(());
+    }
+    let full_requested = format!("{share_prefix}/{}", components.join("/"));
+    let mut current_fs = backing_root.to_path_buf();
+    let mut current_logical = share_prefix;
+    for component in components {
+        let next_fs = current_fs.join(component);
+        let next_logical = format!("{current_logical}/{component}");
+        let failure_reason = match fs::metadata(&next_fs) {
+            Ok(metadata) if metadata.is_dir() => {
+                current_fs = next_fs;
+                current_logical = next_logical;
+                continue;
+            }
+            Ok(_) => format!("'{next_logical}' is not a directory"),
+            Err(_) => format!("'{next_logical}' does not exist"),
+        };
+        let mut candidates = Vec::new();
+        if let Ok(entries) = fs::read_dir(&current_fs) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    continue;
+                }
+                if fs::metadata(entry.path()).is_ok_and(|meta| meta.is_dir()) {
+                    candidates.push(format!("{current_logical}/{name}"));
+                }
+            }
+        }
+        candidates.sort();
+        let suggestion = if candidates.is_empty() {
+            format!("No mountable subdirectories were found under '{current_logical}'.")
+        } else {
+            let total = candidates.len();
+            let mut shown: Vec<String> = candidates
+                .into_iter()
+                .take(MAX_MOUNTABLE_SUBPATH_SUGGESTIONS)
+                .collect();
+            if total > MAX_MOUNTABLE_SUBPATH_SUGGESTIONS {
+                shown.push(format!(
+                    "... ({} more)",
+                    total - MAX_MOUNTABLE_SUBPATH_SUGGESTIONS
+                ));
+            }
+            format!(
+                "Mountable paths under '{current_logical}': {}. Use `smb://{server_host}<path>` with one of those paths.",
+                shown.join(", ")
+            )
+        };
+        return Err(format!(
+            "SMB path '{full_requested}' was not found on {server_host} ({failure_reason}). {suggestion}"
+        ));
+    }
+    Ok(())
 }
 
 fn unregister_smb_share(
@@ -22376,7 +22557,12 @@ fn register_named_share(
         preflight_share_clients(&config, &share, &deferred_offline_nodes)?;
         for (node_id, node) in &config.nodes {
             if config.is_operational_node(node_id) && !deferred_offline_nodes.contains(node_id) {
-                check_remote_idle(node, node_id, &config_path)?;
+                check_remote_idle_for_action(
+                    node,
+                    node_id,
+                    &config_path,
+                    &format!("mount share {share_id}"),
+                )?;
             }
         }
 
@@ -22686,7 +22872,12 @@ fn repair_named_share(
     preflight_share_clients(config, share, deferred_offline_nodes)?;
     for (node_id, node) in &config.nodes {
         if config.is_operational_node(node_id) && !deferred_offline_nodes.contains(node_id) {
-            check_remote_idle(node, node_id, config_path)?;
+            check_remote_idle_for_action(
+                node,
+                node_id,
+                config_path,
+                &format!("mount share {share_id}"),
+            )?;
         }
     }
 
@@ -24812,7 +25003,7 @@ fn add_local_node(
         let node_id = if let Some(id) = existing_id.as_deref() {
             if let Some(existing) = config.nodes.get(id) {
                 if existing.transport != Transport::Local {
-                    check_remote_idle(existing, id, &config_path)?;
+                    check_remote_idle_for_action(existing, id, &config_path, "enroll local node")?;
                 }
             }
             id.to_owned()
@@ -24840,7 +25031,7 @@ fn add_local_node(
             if !config.is_operational_node(existing_id) {
                 continue;
             }
-            check_remote_idle(node, existing_id, &config_path)?;
+            check_remote_idle_for_action(node, existing_id, &config_path, "enroll local node")?;
         }
         let storage_node = config
             .nodes
@@ -26027,7 +26218,7 @@ fn add_ssh_node(
                 "candidate agent bridge returned an unexpected response".into(),
             ));
         }
-        check_remote_idle(&node_config, &node_id, &config_path)?;
+        check_remote_idle_for_action(&node_config, &node_id, &config_path, "enroll node")?;
         if let Err((_, error)) = verify_login_share(&config_path) {
             operation.detail = Some(
                 "login node does not currently see the configured NFS export and share marker"
@@ -27962,6 +28153,53 @@ exec "$@"
             "failed setup left its NFS mount attached"
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mount_rollback_skips_recovery_cleanup_for_uninstalled_shares() {
+        let requests = vec![
+            ClientMountRequest {
+                source: "192.168.6.10:/Users/Shared/macluster".into(),
+                mount_root: PathBuf::from("/Users/Shared/macluster"),
+                share_uuid: "00000000-0000-4000-8000-000000000001".into(),
+                source_alias: None,
+                needs_privileged_mkdir: false,
+                needs_mount: true,
+                force_unmount_existing: false,
+                allow_existing_contents: false,
+                profile: NfsMountProfile::LowLatency,
+            },
+            ClientMountRequest {
+                source: "192.168.6.10:/opt/homebrew".into(),
+                mount_root: PathBuf::from("/opt/homebrew"),
+                share_uuid: "00000000-0000-4000-8000-000000000002".into(),
+                source_alias: None,
+                needs_privileged_mkdir: false,
+                needs_mount: true,
+                force_unmount_existing: false,
+                allow_existing_contents: true,
+                profile: NfsMountProfile::LowLatency,
+            },
+        ];
+        let script = super::persistent_mount_batch_script_with_binary(
+            "/usr/local/bin/macluster",
+            Some(501),
+            &requests,
+        )
+        .expect("build persistent mount setup");
+        assert!(script.contains("macluster_recovery_installed_0=1"));
+        assert!(script.contains("macluster_recovery_installed_1=1"));
+        assert!(script.contains("\"${macluster_recovery_installed_0:-0}\" = 1"));
+        assert!(script.contains("\"${macluster_recovery_installed_1:-0}\" = 1"));
+        let syntax = Command::new("/bin/sh")
+            .args(["-n", "-c", &script])
+            .output()
+            .expect("run shell syntax check");
+        assert!(
+            syntax.status.success(),
+            "mount rollback script must parse: {}",
+            String::from_utf8_lossy(&syntax.stderr)
+        );
     }
 
     #[test]
@@ -39473,6 +39711,49 @@ share_uuid="928e8976-c946-509d-9e62-a3ef787664b7"
         );
         assert!(!backup.exists());
         assert!(backup.with_extension("bak.txn").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn remote_not_idle_error_reflects_operation_context() {
+        assert_eq!(
+            super::format_remote_not_idle_error(
+                "default-001",
+                Some("mount share wdisk"),
+                "remote execution state is Running",
+            ),
+            "cannot mount share wdisk while default-001 is busy; remote execution state is Running"
+        );
+        assert_eq!(
+            super::format_remote_not_idle_error(
+                "worker",
+                None,
+                "remote execution state is Running",
+            ),
+            "cannot remove worker; remote execution state is Running"
+        );
+    }
+
+    #[test]
+    fn verify_mounted_smb_subpath_reports_highest_failing_level_and_candidates() {
+        let root = std::env::temp_dir().join(format!("macluster-smb-subpath-{}", Id128::random()));
+        fs::create_dir_all(root.join("alpha/sub1")).unwrap();
+        fs::create_dir_all(root.join("alpha/sub2")).unwrap();
+        fs::create_dir_all(root.join("beta")).unwrap();
+        fs::write(root.join("alpha/file.txt"), b"hi").unwrap();
+
+        assert!(super::verify_mounted_smb_subpath(&root, "192.0.2.20", "data", "alpha/sub1").is_ok());
+
+        let top_err = super::verify_mounted_smb_subpath(&root, "192.0.2.20", "data", "missing/deep")
+            .unwrap_err();
+        assert!(top_err.contains("SMB path '/data/missing/deep' was not found on 192.0.2.20 ('/data/missing' does not exist)"), "{top_err}");
+        assert!(top_err.contains("Mountable paths under '/data': /data/alpha, /data/beta"), "{top_err}");
+
+        let nested_err = super::verify_mounted_smb_subpath(&root, "192.0.2.20", "data", "alpha/wrong/leaf")
+            .unwrap_err();
+        assert!(nested_err.contains("SMB path '/data/alpha/wrong/leaf' was not found on 192.0.2.20 ('/data/alpha/wrong' does not exist)"), "{nested_err}");
+        assert!(nested_err.contains("Mountable paths under '/data/alpha': /data/alpha/sub1, /data/alpha/sub2"), "{nested_err}");
+
         let _ = fs::remove_dir_all(root);
     }
 }

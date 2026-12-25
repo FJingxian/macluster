@@ -1302,7 +1302,7 @@ fn render_config(options: &InitOptions, context: &InitContext) -> AppResult<Stri
         }
         software_paths.push(software_root.clone());
         source.push_str(&format!(
-            "\n[shares.{}]\nserver = {}\nsource_root = {}\nmount_root = {}\nshare_uuid = {}\n",
+            "\n[shares.{}]\nserver = {}\nsource_root = {}\nmount_root = {}\nshare_uuid = {}\nallow_existing_contents = true\n",
             id,
             toml_string(LOGIN_NODE_ID),
             toml_string(&software_root.to_string_lossy()),
@@ -2499,6 +2499,7 @@ mod tests {
         assert_eq!(share.server.as_str(), LOGIN_NODE_ID);
         assert_eq!(share.source_root, PathBuf::from("/Users/test/mamba"));
         assert_eq!(share.mount_root, PathBuf::from("/Users/test/mamba"));
+        assert!(share.allow_existing_contents);
     }
 
     #[test]
@@ -2540,6 +2541,7 @@ mod tests {
             assert_eq!(share.server.as_str(), LOGIN_NODE_ID);
             assert_eq!(share.source_root, PathBuf::from(path));
             assert_eq!(share.mount_root, PathBuf::from(path));
+            assert!(share.allow_existing_contents);
         }
     }
 

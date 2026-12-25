@@ -1048,6 +1048,7 @@ fn refreshed_manifest(
     })
 }
 
+#[cfg(test)]
 fn install_manifest_matches_endpoint(
     old: &Manifest,
     source: &str,
@@ -1061,6 +1062,35 @@ fn install_manifest_matches_endpoint(
     } else {
         Err("another share owns this NFS recovery target; remove it first".into())
     }
+}
+
+fn install_manifest_allows_update(
+    old: &Manifest,
+    source: &str,
+    target: &Path,
+    mounts: &str,
+) -> Result<(), String> {
+    if old.target != target {
+        return Err("another share owns this NFS recovery target; remove it first".into());
+    }
+    Id128::parse(&old.uuid).map_err(|error| format!("invalid existing NFS recovery UUID: {error}"))?;
+    if old.source == source {
+        // Enrollment verifies the UUID on the NFS source over SSH. A root
+        // LaunchDaemon must not read file data through the NFS mount: macOS
+        // TCC can deny background access and trigger repeated remounts.
+        return Ok(());
+    }
+    if expected(&old.source, target, mounts)? {
+        return Err("another share owns this NFS recovery target; remove it first".into());
+    }
+    if !expected(source, target, mounts)? {
+        return Err("cannot authorize recovery before the NFS mount is verified".into());
+    }
+    // The previous cluster or subnet share is no longer mounted at `target`,
+    // while the new `source` is verified as mounted there; replace the stale
+    // recovery manifest so cross-cluster node transfer and subnet migration
+    // do not require manual LaunchDaemon cleanup.
+    Ok(())
 }
 
 fn write_launch_daemon(target: &Path) -> Result<(), String> {
@@ -1279,7 +1309,8 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                 .to_string();
             cleanup_sibling_recoveries(source, target)?;
             ensure_source_storage_route(source)?;
-            if !expected(source, target, &mount_table()?)? {
+            let mounts = mount_table()?;
+            if !expected(source, target, &mounts)? {
                 return Err("cannot authorize recovery before the NFS mount is verified".into());
             }
             let execution_uid = args[4]
@@ -1297,7 +1328,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                 let old: Manifest =
                     serde_json::from_slice(&fs::read(&manifest_path).map_err(|e| e.to_string())?)
                         .map_err(|e| e.to_string())?;
-                install_manifest_matches_endpoint(&old, source, target)?;
+                install_manifest_allows_update(&old, source, target, &mounts)?;
             }
             unload(target)?;
             write_json(
@@ -1697,6 +1728,49 @@ mod tests {
                 &old,
                 "192.0.2.1:/Users/operator/.cargo",
                 Path::new("/Users/other/.cargo")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn install_replaces_stale_unmounted_previous_cluster_manifest_for_verified_mount() {
+        let old = Manifest {
+            source: "192.168.2.10:/opt/homebrew".into(),
+            target: PathBuf::from("/opt/homebrew"),
+            uuid: "00000000-0000-4000-8000-000000000001".into(),
+            execution_uid: 501,
+            allow_existing_contents: true,
+            profile: NfsMountProfile::LowLatency,
+        };
+        let new_mount_table = "192.168.6.10:/opt/homebrew on /opt/homebrew (nfs)\n";
+        assert!(
+            install_manifest_allows_update(
+                &old,
+                "192.168.6.10:/opt/homebrew",
+                Path::new("/opt/homebrew"),
+                new_mount_table,
+            )
+            .is_ok()
+        );
+
+        let old_still_mounted = "192.168.2.10:/opt/homebrew on /opt/homebrew (nfs)\n";
+        assert!(
+            install_manifest_allows_update(
+                &old,
+                "192.168.6.10:/opt/homebrew",
+                Path::new("/opt/homebrew"),
+                old_still_mounted,
+            )
+            .is_err()
+        );
+
+        assert!(
+            install_manifest_allows_update(
+                &old,
+                "192.168.6.10:/opt/homebrew",
+                Path::new("/Users/other/.cargo"),
+                new_mount_table,
             )
             .is_err()
         );

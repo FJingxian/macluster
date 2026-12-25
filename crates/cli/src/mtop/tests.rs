@@ -652,3 +652,40 @@ fn pool_memory_disk_and_network_sum_only_fresh_complete_pairs() {
     );
     assert_eq!((network.valid_nodes, network.total_nodes), (2, 3));
 }
+
+#[test]
+fn memory_aggregate_sums_compressed_and_swap_across_valid_rows_only() {
+    let rows = vec![
+        ResourceValues {
+            fresh: true,
+            memory_used_bytes: Some(8),
+            memory_total_bytes: Some(16),
+            memory_compressed_bytes: Some(2),
+            swap_used_bytes: Some(1),
+            ..Default::default()
+        },
+        ResourceValues {
+            fresh: true,
+            memory_used_bytes: Some(4),
+            memory_total_bytes: Some(16),
+            memory_compressed_bytes: Some(3),
+            swap_used_bytes: None,
+            ..Default::default()
+        },
+        ResourceValues {
+            fresh: false,
+            memory_used_bytes: Some(100),
+            memory_total_bytes: Some(100),
+            memory_compressed_bytes: Some(50),
+            swap_used_bytes: Some(50),
+            ..Default::default()
+        },
+    ];
+
+    let memory = aggregate_memory(&rows);
+    assert_eq!(memory.used_bytes, Some(12));
+    assert_eq!(memory.total_bytes, Some(32));
+    assert_eq!(memory.compressed_bytes, Some(5));
+    assert_eq!(memory.swap_used_bytes, Some(1));
+    assert_eq!((memory.valid_nodes, memory.total_nodes), (2, 3));
+}

@@ -1877,3 +1877,51 @@ fn input_toggles_help_and_quits_with_q_or_ctrl_c() {
         InputAction::Quit
     );
 }
+
+#[test]
+fn summary_and_detail_views_show_compressed_memory_and_swap_only_when_nonzero() {
+    let mut snapshot = macluster_metrics::unavailable(0, "ok");
+    snapshot.errors.clear();
+    snapshot.memory_used_bytes = Some(12 * 1024 * 1024 * 1024);
+    snapshot.memory_total_bytes = Some(24 * 1024 * 1024 * 1024);
+    snapshot.memory_compressed_bytes = Some(3 * 1024 * 1024 * 1024);
+    snapshot.swap_used_bytes = Some(2 * 1024 * 1024 * 1024);
+
+    let mut state = AppState::empty("mini01");
+    state.nodes.push(UiNode {
+        identity: DisplayNodeIdentity {
+            id: "node-01".into(),
+            host: "192.0.2.1".into(),
+            role: NodeRole::Compute,
+            queues: vec!["mini01".into()],
+            compute_member: true,
+        },
+        metrics: MetricView::Available {
+            snapshot: snapshot.clone(),
+            age: std::time::Duration::ZERO,
+            stale: false,
+        },
+        request_latency: None,
+        jobs: Vec::new(),
+        processes: ProcessView::Loading,
+        fan_control: None,
+        offline: false,
+    });
+    state.selected_id = Some("node-01".into());
+    state.expanded = true;
+
+    let rendered = rendered_lines(160, 40, &state).join("\n");
+    assert!(rendered.contains("CMP 3.0G"), "{rendered}");
+    assert!(rendered.contains("SWP 2.0G"), "{rendered}");
+
+    snapshot.memory_compressed_bytes = Some(0);
+    snapshot.swap_used_bytes = Some(0);
+    state.nodes[0].metrics = MetricView::Available {
+        snapshot,
+        age: std::time::Duration::ZERO,
+        stale: false,
+    };
+    let rendered_zero = rendered_lines(160, 40, &state).join("\n");
+    assert!(!rendered_zero.contains("CMP "), "{rendered_zero}");
+    assert!(!rendered_zero.contains("SWP "), "{rendered_zero}");
+}

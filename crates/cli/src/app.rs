@@ -8257,6 +8257,7 @@ fn aggregate_metrics(nodes: &[NodeMetricRow]) -> MetricSnapshot {
         chip_label: None,
         memory_total_bytes: sum_u64(|metric| metric.memory_total_bytes),
         memory_used_bytes: sum_u64(|metric| metric.memory_used_bytes),
+        memory_compressed_bytes: sum_u64(|metric| metric.memory_compressed_bytes),
         swap_used_bytes: sum_u64(|metric| metric.swap_used_bytes),
         disk_read_bytes_per_sec: sum(|metric| metric.disk_read_bytes_per_sec),
         disk_write_bytes_per_sec: sum(|metric| metric.disk_write_bytes_per_sec),

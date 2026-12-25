@@ -295,6 +295,8 @@ pub(super) fn resources(view: &MetricView) -> ResourceValues {
         cpu_temp_celsius: snapshot.cpu_temp_celsius,
         memory_used_bytes: snapshot.memory_used_bytes,
         memory_total_bytes: snapshot.memory_total_bytes,
+        memory_compressed_bytes: snapshot.memory_compressed_bytes,
+        swap_used_bytes: snapshot.swap_used_bytes,
         disk_read_bytes_per_sec: snapshot.disk_read_bytes_per_sec,
         disk_write_bytes_per_sec: snapshot.disk_write_bytes_per_sec,
         nfs_read_bytes_per_sec: snapshot.nfs_read_bytes_per_sec,
@@ -479,10 +481,11 @@ fn render_summary(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     );
     let memory_text = match (memory.used_bytes, memory.total_bytes) {
         (Some(used), Some(total)) => format!(
-            "MEM(GiB) {:.1} / {:.1}{}",
+            "MEM(GiB) {:.1} / {:.1}{}{}",
             gib(used),
             gib(total),
-            coverage(memory.valid_nodes, memory.total_nodes)
+            coverage(memory.valid_nodes, memory.total_nodes),
+            memory_pressure_suffix(memory.compressed_bytes, memory.swap_used_bytes)
         ),
         _ => format!(
             "MEM(GiB) N/A{}",
@@ -1072,9 +1075,10 @@ fn render_detail(
             }
         )),
         Line::from(format!(
-            "CPU% {}   MEM(GiB) {}   GPU% {}   POWER {}",
+            "CPU% {}   MEM(GiB) {}{}   GPU% {}   POWER {}",
             pair_percent(resources.cpu_percent, resources.cpu_max_percent),
             memory_text(&resources),
+            memory_pressure_suffix(resources.memory_compressed_bytes, resources.swap_used_bytes),
             gpu_cell(&resources),
             power_text(&node.metrics)
         )),
@@ -1207,9 +1211,10 @@ fn render_expanded_detail(
     frame.render_widget(Paragraph::new(header), chunks[0]);
     frame.render_widget(
         Paragraph::new(format!(
-            "CPU% {}   MEM(GiB) {}   GPU% {}   TEMP {}",
+            "CPU% {}   MEM(GiB) {}{}   GPU% {}   TEMP {}",
             pair_percent(resources.cpu_percent, resources.cpu_max_percent),
             memory_text(&resources),
+            memory_pressure_suffix(resources.memory_compressed_bytes, resources.swap_used_bytes),
             gpu_cell(&resources),
             cpu_temperature_text(resources.cpu_temp_celsius)
         )),
@@ -1576,6 +1581,11 @@ fn render_resource_panel(
             "MEM {} {:.0}%",
             memory_text(resources),
             memory_ratio * 100.0
+        )
+    } else if memory_gpu[0].width >= 36 && resources.memory_total_bytes.is_some_and(|total| total > 0) {
+        format!(
+            "{memory_label}{}",
+            memory_pressure_suffix(resources.memory_compressed_bytes, resources.swap_used_bytes)
         )
     } else {
         memory_label
@@ -2107,6 +2117,24 @@ fn memory_text(resources: &ResourceValues) -> String {
     match (resources.memory_used_bytes, resources.memory_total_bytes) {
         (Some(used), Some(total)) => format!("{:.1}/{:.1}", gib(used), gib(total)),
         _ => "N/A".into(),
+    }
+}
+
+fn memory_pressure_suffix(
+    compressed_bytes: Option<u64>,
+    swap_used_bytes: Option<u64>,
+) -> String {
+    let mut parts = Vec::with_capacity(2);
+    if let Some(compressed) = compressed_bytes.filter(|bytes| *bytes > 0) {
+        parts.push(format!("CMP {:.1}G", gib(compressed)));
+    }
+    if let Some(swap) = swap_used_bytes.filter(|bytes| *bytes > 0) {
+        parts.push(format!("SWP {:.1}G", gib(swap)));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", parts.join(" · "))
     }
 }
 

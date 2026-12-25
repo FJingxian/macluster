@@ -68,6 +68,7 @@ pub fn unavailable(sampled_unix_ms: u64, reason: &str) -> MetricSnapshot {
         chip_label: None,
         memory_total_bytes: None,
         memory_used_bytes: None,
+        memory_compressed_bytes: None,
         swap_used_bytes: None,
         disk_read_bytes_per_sec: None,
         disk_write_bytes_per_sec: None,
@@ -371,7 +372,7 @@ mod macos {
             }
         };
 
-        let (memory_total_bytes, memory_used_bytes, swap_used_bytes) = memory_sample(&mut errors);
+        let memory = memory_sample(&mut errors);
         let elapsed = 0.5;
         let (network_rx_bytes_per_sec, network_tx_bytes_per_sec) =
             match (network_before, network_after) {
@@ -438,9 +439,10 @@ mod macos {
             cpu_max_percent,
             logical_cpu_percent,
             chip_label: cached_chip_label(),
-            memory_total_bytes,
-            memory_used_bytes,
-            swap_used_bytes,
+            memory_total_bytes: memory.total_bytes,
+            memory_used_bytes: memory.used_bytes,
+            memory_compressed_bytes: memory.compressed_bytes,
+            swap_used_bytes: memory.swap_used_bytes,
             disk_read_bytes_per_sec,
             disk_write_bytes_per_sec,
             nfs_read_bytes_per_sec,
@@ -474,7 +476,7 @@ mod macos {
                 None
             }
         };
-        let (memory_total_bytes, memory_used_bytes, swap_used_bytes) = memory_sample(&mut errors);
+        let memory = memory_sample(&mut errors);
         let mut power = power_sample(&mut errors);
         let (system_disk_capacity, external_disk_capacities) = disk_capacity_sample();
         let cached_hardware = power.hardware_age_ms.is_some_and(|age| age <= 18_000);
@@ -495,9 +497,10 @@ mod macos {
             cpu_max_percent,
             logical_cpu_percent: None,
             chip_label: cached_chip_label(),
-            memory_total_bytes,
-            memory_used_bytes,
-            swap_used_bytes,
+            memory_total_bytes: memory.total_bytes,
+            memory_used_bytes: memory.used_bytes,
+            memory_compressed_bytes: memory.compressed_bytes,
+            swap_used_bytes: memory.swap_used_bytes,
             disk_read_bytes_per_sec: None,
             disk_write_bytes_per_sec: None,
             nfs_read_bytes_per_sec: None,
@@ -1329,9 +1332,23 @@ mod macos {
             .collect()
     }
 
-    fn memory_sample(
-        errors: &mut BTreeMap<String, String>,
-    ) -> (Option<u64>, Option<u64>, Option<u64>) {
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    struct MemorySample {
+        total_bytes: Option<u64>,
+        used_bytes: Option<u64>,
+        compressed_bytes: Option<u64>,
+        swap_used_bytes: Option<u64>,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct VmStatMemory {
+        used_bytes: Option<u64>,
+        fallback_available_bytes: Option<u64>,
+        compressed_bytes: Option<u64>,
+        page_bytes: u64,
+    }
+
+    fn memory_sample(errors: &mut BTreeMap<String, String>) -> MemorySample {
         let total = Command::new("/usr/sbin/sysctl")
             .args(["-n", "hw.memsize"])
             .output()
@@ -1340,34 +1357,52 @@ mod macos {
             .and_then(|result| String::from_utf8(result.stdout).ok())
             .and_then(|value| value.trim().parse::<u64>().ok());
         let vm = Command::new("/usr/bin/vm_stat").output();
-        let used = match vm {
+        let (used_bytes, compressed_bytes) = match vm {
             Ok(output) if output.status.success() => {
                 match String::from_utf8(output.stdout)
                     .ok()
                     .and_then(|text| parse_vm_stat(&text))
                 {
-                    Some((available, _)) => {
-                        total.map(|total| total.saturating_sub(available.min(total)))
-                    }
+                    Some(stats) => (
+                        resolve_vm_stat_used_bytes(stats, total),
+                        stats.compressed_bytes,
+                    ),
                     None => {
                         errors.insert("memory".into(), "could not parse vm_stat counters".into());
-                        None
+                        (None, None)
                     }
                 }
             }
             _ => {
                 errors.insert("memory".into(), "vm_stat failed".into());
-                None
+                (None, None)
             }
         };
-        let total = total.or_else(|| {
+        let total_bytes = total.or_else(|| {
             errors.insert("memory".into(), "hw.memsize query failed".into());
             None
         });
-        (total, used, None)
+        let swap_used_bytes = swap_used_bytes();
+        MemorySample {
+            total_bytes,
+            used_bytes,
+            compressed_bytes,
+            swap_used_bytes,
+        }
     }
 
-    fn parse_vm_stat(input: &str) -> Option<(u64, u64)> {
+    fn resolve_vm_stat_used_bytes(stats: VmStatMemory, total: Option<u64>) -> Option<u64> {
+        if let Some(used) = stats.used_bytes {
+            return Some(match total {
+                Some(total) => used.min(total),
+                None => used,
+            });
+        }
+        let available = stats.fallback_available_bytes?;
+        total.map(|total| total.saturating_sub(available.min(total)))
+    }
+
+    fn parse_vm_stat(input: &str) -> Option<VmStatMemory> {
         let page_bytes = input
             .lines()
             .next()?
@@ -1379,20 +1414,89 @@ mod macos {
             .ok()?;
         let mut free = None;
         let mut inactive = None;
+        let mut wired = None;
+        let mut purgeable = None;
+        let mut anonymous = None;
+        let mut compressor = None;
         for line in input.lines() {
             if let Some(value) = line.strip_prefix("Pages free:") {
                 free = parse_pages(value);
-            }
-            if let Some(value) = line.strip_prefix("Pages inactive:") {
+            } else if let Some(value) = line.strip_prefix("Pages inactive:") {
                 inactive = parse_pages(value);
+            } else if let Some(value) = line.strip_prefix("Pages wired down:") {
+                wired = parse_pages(value);
+            } else if let Some(value) = line.strip_prefix("Pages purgeable:") {
+                purgeable = parse_pages(value);
+            } else if let Some(value) = line.strip_prefix("Anonymous pages:") {
+                anonymous = parse_pages(value);
+            } else if let Some(value) = line.strip_prefix("Pages occupied by compressor:") {
+                compressor = parse_pages(value);
             }
         }
-        let free = free?;
-        let inactive = inactive?;
-        Some((
-            (free.saturating_add(inactive)).saturating_mul(page_bytes),
+        let compressed_bytes = compressor.map(|pages| pages.saturating_mul(page_bytes));
+        // Match macOS Activity Monitor's Memory Used formula:
+        // App Memory (Anonymous - Purgeable) + Wired + Occupied by Compressor.
+        // Subtracting Pages inactive under-reports live anonymous memory on
+        // modern macOS because untouched app pages sit on the inactive queue.
+        let used_bytes = match (anonymous, wired, compressor) {
+            (Some(anonymous), Some(wired), Some(compressor)) => {
+                let app_pages = anonymous.saturating_sub(purgeable.unwrap_or(0));
+                Some(
+                    app_pages
+                        .saturating_add(wired)
+                        .saturating_add(compressor)
+                        .saturating_mul(page_bytes),
+                )
+            }
+            _ => None,
+        };
+        let fallback_available_bytes = free
+            .zip(inactive)
+            .map(|(free, inactive)| free.saturating_add(inactive).saturating_mul(page_bytes));
+        if used_bytes.is_none() && fallback_available_bytes.is_none() {
+            return None;
+        }
+        Some(VmStatMemory {
+            used_bytes,
+            fallback_available_bytes,
+            compressed_bytes,
             page_bytes,
-        ))
+        })
+    }
+
+    fn swap_used_bytes() -> Option<u64> {
+        let output = Command::new("/usr/sbin/sysctl")
+            .args(["-n", "vm.swapusage"])
+            .output()
+            .ok()
+            .filter(|result| result.status.success())?;
+        let text = String::from_utf8(output.stdout).ok()?;
+        parse_swapusage(&text)
+    }
+
+    fn parse_swapusage(input: &str) -> Option<u64> {
+        let after_used = input.split_once("used =")?.1.trim_start();
+        let token = after_used.split_whitespace().next()?;
+        if token.is_empty() {
+            return None;
+        }
+        let split_at = token
+            .find(|ch: char| !ch.is_ascii_digit() && ch != '.')
+            .unwrap_or(token.len());
+        let (number, unit) = token.split_at(split_at);
+        let value = number.parse::<f64>().ok()?;
+        if !value.is_finite() || value < 0.0 {
+            return None;
+        }
+        let multiplier = match unit.to_ascii_uppercase().as_str() {
+            "" | "B" => 1.0,
+            "K" | "KB" | "KIB" => 1024.0,
+            "M" | "MB" | "MIB" => 1024.0 * 1024.0,
+            "G" | "GB" | "GIB" => 1024.0 * 1024.0 * 1024.0,
+            "T" | "TB" | "TIB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+            _ => return None,
+        };
+        Some((value * multiplier).round() as u64)
     }
 
     fn parse_pages(value: &str) -> Option<u64> {
@@ -1583,8 +1687,20 @@ mod macos {
     }
 
     #[cfg(test)]
-    pub(super) fn parse_vm_stat_fixture(input: &str) -> Option<(u64, u64)> {
-        parse_vm_stat(input)
+    pub(super) fn parse_vm_stat_fixture(
+        input: &str,
+        total: Option<u64>,
+    ) -> Option<(Option<u64>, Option<u64>, u64)> {
+        let stats = parse_vm_stat(input)?;
+        Some((
+            resolve_vm_stat_used_bytes(stats, total),
+            stats.compressed_bytes,
+            stats.page_bytes,
+        ))
+    }
+    #[cfg(test)]
+    pub(super) fn parse_swapusage_fixture(input: &str) -> Option<u64> {
+        parse_swapusage(input)
     }
     #[cfg(test)]
     pub(super) fn parse_netstat_fixture(input: &str) -> Option<(u64, u64)> {
@@ -1661,12 +1777,55 @@ mod tests {
 
     #[cfg(target_vendor = "apple")]
     #[test]
-    fn vm_stat_uses_only_free_and_inactive_pages() {
-        let text = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 10.\nPages inactive: 20.\nPages occupied by compressor: 999.\n";
+    fn vm_stat_uses_activity_monitor_formula_and_reports_compressed_memory() {
+        let text = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
+Pages free: 142159.\n\
+Pages inactive: 233377.\n\
+Pages wired down: 164504.\n\
+Pages purgeable: 23.\n\
+Anonymous pages: 278645.\n\
+Pages stored in compressor: 404778.\n\
+Pages occupied by compressor: 207855.\n";
+        let total = 24 * 1024 * 1024 * 1024_u64;
+        let expected_used = ((278_645 - 23) + 164_504 + 207_855) * 16_384_u64;
+        let expected_compressed = 207_855 * 16_384_u64;
         assert_eq!(
-            super::macos::parse_vm_stat_fixture(text),
-            Some((30 * 16384, 16384))
+            super::macos::parse_vm_stat_fixture(text, Some(total)),
+            Some((Some(expected_used), Some(expected_compressed), 16_384))
         );
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn vm_stat_falls_back_to_free_and_inactive_when_activity_counters_are_absent() {
+        let text = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 10.\nPages inactive: 20.\nPages occupied by compressor: 999.\n";
+        let total = 100 * 16_384_u64;
+        assert_eq!(
+            super::macos::parse_vm_stat_fixture(text, Some(total)),
+            Some((Some(70 * 16_384), Some(999 * 16_384), 16_384))
+        );
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn swapusage_parses_used_bytes_across_units() {
+        assert_eq!(
+            super::macos::parse_swapusage_fixture(
+                "total = 3072.00M  used = 1378.50M  free = 1693.50M  (encrypted)\n"
+            ),
+            Some((1378.50_f64 * 1024.0 * 1024.0).round() as u64)
+        );
+        assert_eq!(
+            super::macos::parse_swapusage_fixture(
+                "total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)"
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            super::macos::parse_swapusage_fixture("total = 4.00G  used = 1.50G  free = 2.50G"),
+            Some((1.50_f64 * 1024.0 * 1024.0 * 1024.0).round() as u64)
+        );
+        assert_eq!(super::macos::parse_swapusage_fixture("invalid"), None);
     }
 
     #[cfg(target_vendor = "apple")]

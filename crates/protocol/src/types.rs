@@ -317,6 +317,10 @@ pub struct MetricSnapshot {
     pub chip_label: Option<String>,
     pub memory_total_bytes: Option<u64>,
     pub memory_used_bytes: Option<u64>,
+    /// Physical RAM currently occupied by macOS's VM compressor (`Pages
+    /// occupied by compressor`). Older Agents omit this optional detail field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_compressed_bytes: Option<u64>,
     pub swap_used_bytes: Option<u64>,
     pub disk_read_bytes_per_sec: Option<f64>,
     pub disk_write_bytes_per_sec: Option<f64>,
@@ -483,6 +487,7 @@ mod metric_snapshot_tests {
             chip_label: None,
             memory_total_bytes: None,
             memory_used_bytes: None,
+            memory_compressed_bytes: None,
             swap_used_bytes: None,
             disk_read_bytes_per_sec: None,
             disk_write_bytes_per_sec: None,
@@ -566,6 +571,35 @@ mod metric_snapshot_tests {
             encoded.get("cpu_temp_celsius"),
             Some(&serde_json::Value::Null)
         );
+    }
+
+    #[test]
+    fn metric_snapshot_round_trips_compressed_memory_and_accepts_legacy_json() {
+        let legacy = serde_json::json!({
+            "sampled_unix_ms": 1,
+            "cpu_percent": null,
+            "cpu_max_percent": null,
+            "memory_total_bytes": 16_000,
+            "memory_used_bytes": 8_000,
+            "swap_used_bytes": null,
+            "disk_read_bytes_per_sec": null,
+            "disk_write_bytes_per_sec": null,
+            "network_rx_bytes_per_sec": null,
+            "network_tx_bytes_per_sec": null,
+            "power_watts": null,
+            "power_scope": null,
+            "stale": false,
+            "errors": {}
+        });
+        let mut snapshot: MetricSnapshot = serde_json::from_value(legacy).unwrap();
+        assert_eq!(snapshot.memory_compressed_bytes, None);
+        assert!(serde_json::to_value(&snapshot).unwrap().get("memory_compressed_bytes").is_none());
+
+        snapshot.memory_compressed_bytes = Some(2_048);
+        let encoded = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(encoded["memory_compressed_bytes"], 2_048);
+        let decoded: MetricSnapshot = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.memory_compressed_bytes, Some(2_048));
     }
 }
 

@@ -276,6 +276,8 @@ pub struct ResourceValues {
     pub cpu_temp_celsius: Option<f64>,
     pub memory_used_bytes: Option<u64>,
     pub memory_total_bytes: Option<u64>,
+    pub memory_compressed_bytes: Option<u64>,
+    pub swap_used_bytes: Option<u64>,
     pub disk_read_bytes_per_sec: Option<f64>,
     pub disk_write_bytes_per_sec: Option<f64>,
     pub nfs_read_bytes_per_sec: Option<f64>,
@@ -461,6 +463,8 @@ pub fn aggregate_cpu(rows: &[ResourceValues]) -> CpuAggregate {
 pub struct MemoryAggregate {
     pub used_bytes: Option<u64>,
     pub total_bytes: Option<u64>,
+    pub compressed_bytes: Option<u64>,
+    pub swap_used_bytes: Option<u64>,
     pub valid_nodes: usize,
     pub total_nodes: usize,
 }
@@ -473,6 +477,10 @@ pub fn aggregate_memory(rows: &[ResourceValues]) -> MemoryAggregate {
     let include_stale = all_rows_stale(rows);
     let mut used = 0_u64;
     let mut total = 0_u64;
+    let mut compressed = 0_u64;
+    let mut compressed_nodes = 0_usize;
+    let mut swap = 0_u64;
+    let mut swap_nodes = 0_usize;
     for row in rows {
         if !row.fresh && !include_stale {
             continue;
@@ -480,12 +488,26 @@ pub fn aggregate_memory(rows: &[ResourceValues]) -> MemoryAggregate {
         if let Some((row_used, row_total)) = row.memory_used_bytes.zip(row.memory_total_bytes) {
             used = used.saturating_add(row_used);
             total = total.saturating_add(row_total);
+            if let Some(row_compressed) = row.memory_compressed_bytes {
+                compressed = compressed.saturating_add(row_compressed);
+                compressed_nodes += 1;
+            }
+            if let Some(row_swap) = row.swap_used_bytes {
+                swap = swap.saturating_add(row_swap);
+                swap_nodes += 1;
+            }
             result.valid_nodes += 1;
         }
     }
     if result.valid_nodes > 0 {
         result.used_bytes = Some(used);
         result.total_bytes = Some(total);
+        if compressed_nodes > 0 {
+            result.compressed_bytes = Some(compressed);
+        }
+        if swap_nodes > 0 {
+            result.swap_used_bytes = Some(swap);
+        }
     }
     result
 }
